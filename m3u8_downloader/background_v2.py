@@ -243,7 +243,7 @@ class TaskBackgroundController(QObject):
         settings = self._service.load_app_settings()
         for task in self._service.promote_due_retries():
             self._record_log(task.id, "下载", "自动重试等待结束，任务已重新排队")
-        tasks = self._service.list_tasks()
+        tasks = self._service.scheduling_tasks()
         plan = self._scheduler.plan(
             tasks,
             download_limit=settings.download_task_limit,

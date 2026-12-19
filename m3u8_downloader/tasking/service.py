@@ -133,6 +133,15 @@ class TaskService:
                 )
         return tasks
 
+    def view_snapshot(self, previous):
+        return self._repository.view_snapshot(previous)
+
+    def scheduling_tasks(self):
+        return self._repository.scheduling_tasks()
+
+    def last_directory(self):
+        return self._repository.last_directory()
+
     def list_tasks(self) -> List[Task]:
         return self._repository.list_tasks()
 
@@ -170,7 +179,7 @@ class TaskService:
         if profile is not None and profile.protected_cookie:
             return profile.protected_cookie
         # Older versions stored manually entered login information only on tasks.
-        matching = [task for task in self._repository.list_tasks()
+        matching = [task for task in self._repository.legacy_login_tasks()
                     if task.source_kind is SourceKind.WEB_PAGE
                     and self._site_hostname(task.source_url) == hostname
                     and task.settings.protected_cookie]
@@ -862,7 +871,7 @@ class TaskService:
     def promote_due_retries(self) -> List[Task]:
         now = self._clock()
         promoted: List[Task] = []
-        for task in self._repository.list_tasks():
+        for task in self._repository.scheduling_tasks(retries_only=True):
             if (
                 task.download_status is not DownloadStatus.RETRY_WAIT
                 or task.retry_at is None

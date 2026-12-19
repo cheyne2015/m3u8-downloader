@@ -519,3 +519,39 @@ def test_retry_wait_displays_next_attempt_and_budget(menu_window, tmp_path):
     window.task_list.setCurrentRow(0)
     assert waiting.retry_at.strftime("%H:%M:%S") in window.info_view.toPlainText()
     assert "自动重试 1/" in window.info_view.toPlainText()
+
+def test_completion_inserts_only_new_history_card(menu_window, tmp_path):
+    window, service = menu_window
+    tasks = service.create_tasks(CreateTaskRequest(
+        addresses="https://example.test/1.m3u8\nhttps://example.test/2.m3u8",
+        save_directory=str(tmp_path)))
+    for index, task in enumerate(tasks):
+        item = service.prepare_output_paths(task.id, OutputPlanner())[0]
+        output = tmp_path / f"{index}.mp4"
+        output.write_bytes(b"done")
+        service.complete_item(task.id, item.id, output)
+        service.finish_parent_if_handled(task.id)
+        window.refresh_tasks()
+        if index == 0:
+            first = window.completed_list.item(0)
+            card = window.completed_list.itemWidget(first)
+    assert window.completed_list.item(1) is first
+    assert window.completed_list.itemWidget(first) is card
+
+
+def test_progress_refresh_keeps_card_and_quick_input(menu_window, tmp_path):
+    window, service = menu_window
+    task = service.create_tasks(CreateTaskRequest(
+        addresses="https://example.test/movie.m3u8", save_directory=str(tmp_path)))[0]
+    item = service.prepare_output_paths(task.id, OutputPlanner())[0]
+    service.start_item(task.id, item.id)
+    window.refresh_tasks()
+    card = window.task_list.itemWidget(window.task_list.item(0))
+    window.quick_address_edit.setText("https://example.test/new")
+    window.quick_address_edit.selectAll()
+    service.update_item_progress(task.id, item.id, {"downloaded": 512, "byte_total": 1024})
+    window.refresh_tasks()
+    assert window.task_list.itemWidget(window.task_list.item(0)) is card
+    assert window.quick_address_edit.selectedText() == "https://example.test/new"
+    from PySide6.QtWidgets import QProgressBar
+    assert card.findChild(QProgressBar).value() == 50

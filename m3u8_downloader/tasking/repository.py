@@ -412,6 +412,47 @@ class SQLiteTaskRepository:
                 connection.execute("DELETE FROM download_items WHERE task_id = ?", key)
                 self._insert_bundle_items(connection, restart_items)
 
+    def view_snapshot(self, previous):
+        # 同一读事务内取得父子记录。只保留当前行，完整行相同时复用不可变对象。
+        task_cache, item_cache = previous
+        tasks, grouped = {}, {}
+        items = {}
+        with self._connect() as connection:
+            connection.execute("BEGIN")
+            for row in connection.execute("SELECT * FROM tasks ORDER BY queue_position, created_at, id"):
+                key = row["id"]
+                old = task_cache.get(key)
+                tasks[key] = old if old and old[0] == row else (row, self._from_row(row))
+            for row in connection.execute("SELECT * FROM download_items ORDER BY task_id, output_index, id"):
+                key = row["id"]
+                old = item_cache.get(key)
+                entry = old if old and old[0] == row else (row, self._item_from_row(row))
+                items[key] = entry
+                grouped.setdefault(row["task_id"], []).append(entry[1])
+        return [entry[1] for entry in tasks.values()], grouped, (tasks, items)
+
+    def scheduling_tasks(self, retries_only=False):
+        clause = ("download_status = 'retry_wait'" if retries_only else
+                  "download_status IN ('waiting','running','merging') OR extraction_status IN ('waiting','running')")
+        with self._connect() as connection:
+            rows = connection.execute("SELECT * FROM tasks WHERE " + clause).fetchall()
+        return [self._from_row(row) for row in rows]
+
+    def last_directory(self):
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT save_directory FROM tasks ORDER BY queue_position DESC, created_at DESC, id DESC LIMIT 1"
+            ).fetchone()
+        return row[0] if row else None
+
+    def legacy_login_tasks(self):
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM tasks WHERE source_kind='web_page' "
+                "AND json_extract(settings_json,'$.protected_cookie') <> '' ORDER BY queue_position, created_at, id"
+            ).fetchall()
+        return [self._from_row(row) for row in rows]
+
     def list_tasks(self) -> List[Task]:
         with self._connect() as connection:
             rows = connection.execute(

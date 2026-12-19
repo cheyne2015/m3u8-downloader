@@ -432,7 +432,24 @@ class TaskCard(QWidget):
         title_row.addWidget(name, 1)
         title_row.addWidget(self.status_label)
         layout.addLayout(title_row)
+        self.name_label = name
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(8)
+        layout.addWidget(self.progress_bar)
+        self.meta = QLabel()
+        self.meta.setObjectName("muted")
+        layout.addWidget(self.meta)
+        self.update_task(task, items)
+
+    def update_task(self, task, items):
+        self.name_label.setText(task.name)
+        self.status_label.setText(_task_status(task))
         selected = [item for item in (items or []) if item.status.value != "unselected"]
+        progress = self.progress_bar
+        busy = task.extraction_status in {ExtractionStatus.WAITING, ExtractionStatus.RUNNING}
+        progress.setVisible(bool(selected) or busy)
+        details = []
         if selected:
             total = sum(item.total_bytes or item.estimated_bytes or 0 for item in selected)
             done = sum(
@@ -452,14 +469,9 @@ class TaskCard(QWidget):
             else:
                 handled = sum(item.status.value in {"completed", "skipped"} for item in selected)
                 progress_value = int(handled * 100 / len(selected))
-            progress = QProgressBar()
             progress.setRange(0, 100)
             progress.setValue(progress_value)
-            progress.setTextVisible(False)
-            progress.setFixedHeight(8)
-            layout.addWidget(progress)
-            total_size = sum(item.total_bytes or item.estimated_bytes or 0 for item in selected)
-            details = []
+            total_size = total
             if total_size:
                 details.append(f"{_format_bytes(done)} / {_format_bytes(total_size)}")
             speed = sum(
@@ -468,16 +480,10 @@ class TaskCard(QWidget):
             )
             if speed:
                 details.append(f"{_format_bytes(speed)}/秒")
-            if details:
-                meta = QLabel("  ·  ".join(details))
-                meta.setObjectName("muted")
-                layout.addWidget(meta)
-        elif task.extraction_status in {ExtractionStatus.WAITING, ExtractionStatus.RUNNING}:
-            progress = QProgressBar()
+        elif busy:
             progress.setRange(0, 0)
-            progress.setTextVisible(False)
-            progress.setFixedHeight(8)
-            layout.addWidget(progress)
+        self.meta.setText("  ·  ".join(details))
+        self.meta.setVisible(bool(details))
 
 
 def _ask_duplicate_source_action(parent: QWidget) -> str:
@@ -758,6 +764,13 @@ class MainWindow(QMainWindow):
         self._task_item_snapshot = {}
         self._shown_content_duplicates: set[str] = set()
         self._updating_item_table = False
+        self._view_cache = ({}, {})
+        self._task_timer = QTimer(self)
+        self._task_timer.setSingleShot(True)
+        self._task_timer.timeout.connect(self.refresh_tasks)
+        self._log_timer = QTimer(self)
+        self._log_timer.setSingleShot(True)
+        self._log_timer.timeout.connect(self._refresh_logs)
         self._detail_render_state = None
         self._temp_manager = TempFileManager()
         self._last_temp_scan = TempScan()
@@ -1010,6 +1023,7 @@ class MainWindow(QMainWindow):
         )
         self.pages.setMinimumHeight(0)
         self.task_list = DeselectableListWidget()
+        self.task_list.setUniformItemSizes(True)
         self.task_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.task_list.itemSelectionChanged.connect(
             lambda: self._sync_task_detail_from_selection(self.task_list)
@@ -1019,6 +1033,7 @@ class MainWindow(QMainWindow):
             lambda position: self._show_task_menu(self.task_list, position)
         )
         self.completed_list = DeselectableListWidget()
+        self.completed_list.setUniformItemSizes(True)
         self.completed_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.completed_list.itemSelectionChanged.connect(
             lambda: self._sync_task_detail_from_selection(self.completed_list)
@@ -1611,8 +1626,7 @@ class MainWindow(QMainWindow):
         self.new_task_dialog.open()
 
     def _last_save_directory(self) -> str:
-        tasks = self._service.list_tasks()
-        return tasks[-1].save_directory if tasks else str(Path.home() / "Downloads")
+        return self._service.last_directory() or str(Path.home() / "Downloads")
 
     def _paste_quick_address(self) -> None:
         value = QApplication.clipboard().text().strip()
@@ -1673,8 +1687,6 @@ class MainWindow(QMainWindow):
             return
         self.quick_address_edit.clear()
         self._tasks_created(tasks)
-        self._switch_view(0)
-        self._show_task_by_id(tasks[-1].id)
         self._show_feedback("任务已添加，正在开始处理")
 
     def _locate_existing_task(self, task_id: str) -> None:
@@ -1688,14 +1700,21 @@ class MainWindow(QMainWindow):
     def _tasks_created(self, tasks: list[Task]) -> None:
         for task in tasks:
             self._service.add_log(task.id, "信息", "任务", "任务已创建")
-        self.refresh_tasks()
-        self._refresh_logs()
         if tasks:
             self._switch_view(0)
             self._show_task_by_id(tasks[-1].id)
             self._show_feedback(f"已创建 {len(tasks)} 个任务")
 
+    def schedule_task_refresh(self):
+        if not self._task_timer.isActive():
+            self._task_timer.start(90)
+
+    def schedule_log_refresh(self, _task_id, _message):
+        if not self._log_timer.isActive():
+            self._log_timer.start(100)
+
     def refresh_tasks(self) -> None:
+        self._task_timer.stop()
         selected_ids = {
             task_list: {
                 item.data(Qt.ItemDataRole.UserRole).id
@@ -1714,13 +1733,16 @@ class MainWindow(QMainWindow):
             task_list: task_list.verticalScrollBar().value()
             for task_list in (self.task_list, self.completed_list)
         }
+        anchors = {}
+        for view, position in scroll_positions.items():
+            if position and position < view.count() and not view.verticalScrollBar().isSliderDown():
+                anchors[view] = view.item(position).data(Qt.ItemDataRole.UserRole).id
         query = self.search_edit.text().strip().lower() if hasattr(self, "search_edit") else ""
-        tasks = self._service.list_tasks()
+        tasks, all_task_items, self._view_cache = self._service.view_snapshot(self._view_cache)
         names = {task.id: task.name for task in tasks}
         if self._log_task_names.keys() - names.keys():
             self._log_render_key = None
         self._log_task_names = names
-        all_task_items = self._service.list_all_items()
         speeds = self._speed_tracker.update([item for items in all_task_items.values() for item in items])
         all_task_items = {task_id: [item if item.speed_bps == speeds[item.id] else replace(item, speed_bps=speeds[item.id]) for item in items]
                           for task_id, items in all_task_items.items()}
@@ -1770,12 +1792,11 @@ class MainWindow(QMainWindow):
         displayed = {self.task_list: [], self.completed_list: []}
         for task in active_tasks + completed_tasks:
             task_items = task_items_by_id[task.id]
-            searchable = "\n".join([
+            if query and query not in "\n".join([
                 task.name, task.source_url, task.save_directory,
                 *(item.source_url for item in task_items),
                 *(item.output_path for item in task_items),
-            ]).lower()
-            if query and query not in searchable:
+            ]).lower():
                 continue
             if task.download_status is not DownloadStatus.COMPLETED and not self._matches_status_filter(task):
                 continue
@@ -1800,7 +1821,11 @@ class MainWindow(QMainWindow):
             active_list = self.completed_list if self.pages.currentIndex() == 1 else self.task_list
             self._sync_task_detail_from_selection(active_list)
         for task_list, position in scroll_positions.items():
-            task_list.verticalScrollBar().setValue(position)
+            anchor = task_list._task_rows.get(anchors.get(task_list))
+            if anchor is not None:
+                position = task_list.row(anchor)
+            if task_list.verticalScrollBar().value() != position:
+                task_list.verticalScrollBar().setValue(position)
         if self.pages.currentIndex() == 0:
             self.page_title.setText(
                 self._global_download_status(active_tasks, task_items_by_id)
@@ -1865,40 +1890,43 @@ class MainWindow(QMainWindow):
         selected_ids: set[str],
         current_id: str,
     ) -> None:
-        desired_ids = [task.id for task, _items in desired]
-        existing_ids = [
-            task_list.item(row).data(Qt.ItemDataRole.UserRole).id
-            for row in range(task_list.count())
-        ]
-        blocker = QSignalBlocker(task_list)
-        if existing_ids != desired_ids:
-            task_list.clear()
-            for task, task_items in desired:
-                item = QListWidgetItem()
-                item.setData(Qt.ItemDataRole.UserRole, task)
-                item.setSizeHint(QSize(0, self._task_card_height(task, task_items)))
-                item._render_state = (task, tuple(task_items))
-                task_list.addItem(item)
-                task_list.setItemWidget(item, TaskCard(task, task_items))
-        else:
+        # 新任务插入、完成和删除均保留其余卡片与选择模型。
+        rows = getattr(task_list, "_task_rows", {})
+        wanted = {task.id for task, _ in desired}
+        with QSignalBlocker(task_list):
+            for key in rows.keys() - wanted:
+                item = rows.pop(key)
+                task_list.takeItem(task_list.row(item))
             for row, (task, task_items) in enumerate(desired):
-                item = task_list.item(row)
+                item = rows.get(task.id)
                 state = (task, tuple(task_items))
+                if item is None:
+                    item = rows[task.id] = QListWidgetItem()
+                    item.setSizeHint(QSize(0, self._task_card_height(task, task_items)))
+                    task_list.insertItem(row, item)
+                else:
+                    old = task_list.row(item)
+                    if old != row:
+                        model = task_list.model()
+                        model.moveRow(task_list.rootIndex(), old, task_list.rootIndex(), row)
+                    if item._render_state == state:
+                        continue
+                item._render_state = state
                 item.setData(Qt.ItemDataRole.UserRole, task)
-                item.setSizeHint(QSize(0, self._task_card_height(task, task_items)))
-                if getattr(item, "_render_state", None) != state:
-                    item._render_state = state
+                card = task_list.itemWidget(item)
+                if card is None:
                     task_list.setItemWidget(item, TaskCard(task, task_items))
-        for row in range(task_list.count()):
-            item = task_list.item(row)
-            task_id = item.data(Qt.ItemDataRole.UserRole).id
-            item.setSelected(task_id in selected_ids)
-            if task_id == current_id:
-                task_list.selectionModel().setCurrentIndex(
-                    task_list.indexFromItem(item),
-                    QItemSelectionModel.SelectionFlag.NoUpdate,
-                )
-        del blocker
+                else:
+                    card.update_task(task, task_items)
+            task_list._task_rows = rows
+            if current_id and current_id not in rows:
+                task_list.selectionModel().clearCurrentIndex()
+            for item in task_list.selectedItems():
+                if item.data(Qt.ItemDataRole.UserRole).id not in selected_ids:
+                    item.setSelected(False)
+            for key in selected_ids & rows.keys():
+                if not rows[key].isSelected():
+                    rows[key].setSelected(True)
 
     @staticmethod
     def _global_download_status(tasks: list[Task], task_items_by_id: dict[str, list]) -> str:
@@ -3528,8 +3556,8 @@ def run_gui_v2(service: TaskService) -> int:
         ),
         parent=window,
     )
-    controller.changed.connect(window.refresh_tasks)
-    controller.log.connect(lambda _task_id, _message: window._refresh_logs())
+    controller.changed.connect(window.schedule_task_refresh)
+    controller.log.connect(window.schedule_log_refresh)
     window.background_controller = controller
     controller.login_required.connect(window._prompt_for_login)
     window.global_speed_limit_changed = downloader_adapter.set_global_speed_limit

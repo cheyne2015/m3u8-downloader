@@ -12,7 +12,7 @@
 
 ## 下载
 
-**推荐使用 [Windows 64 位一键安装包](https://github.com/cheyne2015/m3u8-downloader/releases/download/v2.2.9/m3u8-downloader-2.2.9-setup-x64.exe)**，包含主程序和深度组件。下载后双击即可安装，无需手动解压。
+**推荐使用 [Windows 64 位一键安装包](https://github.com/cheyne2015/m3u8-downloader/releases/download/v2.2.10/m3u8-downloader-2.2.10-setup-x64.exe)**，包含主程序和深度组件。下载后双击即可安装，无需手动解压。
 
 - 全新安装可直接使用默认位置。
 - 从旧版升级时请先在托盘退出程序。把安装包放到原程序目录运行可直接识别位置，也可以点击“浏览”选中含有 `m3u8-dl.exe` 的原目录。点击“一键安装 / 升级”，验证通过后自动启动。请保留任务数据和便携模式标记。
@@ -31,6 +31,12 @@ m3u8-downloader\m3u8-dl.exe
 直接 M3U8 下载和普通网页提取不要求用户安装 Python、Qt 或 ffmpeg。需要深度网页提取时，下载 [深度提取组件 1.1.10](https://github.com/cheyne2015/m3u8-downloader/releases/download/v2.2.9/m3u8-downloader-deep-runtime-1.1.10-windows-x64.zip)，把两个压缩包解压到同一位置。
 
 **2.2.5 的抖音支持需要深度组件 1.1.7。** 组件包含 Playwright 和 Chromium 无界面内核，无需另行安装 Python 或浏览器环境。请先完全退出程序，再替换程序文件和 `deep-runtime` 文件夹；保留自己的 `portable.flag` 和 `data`（如有）。
+
+### 2.2.10 更新
+
+- 修复连续添加和完成短任务时列表反复重建造成的卡顿。只增删变化的行，复用进度卡片，滚动时保留当前阅读位置。
+- 合并密集的后台刷新请求，减少历史任务对输入、调度和查询速度的影响。
+- 2.2.9 用户可在设置中检查更新并选择“校验并安装更新”。深度组件仍为 1.1.10，已安装的用户无需重新下载组件。
 
 ### 2.2.9 更新
 
