@@ -179,6 +179,8 @@ def convert_ts_to_mp4_ffmpeg(
 
 def validate_media_file(path: str) -> None:
     """快速验证容器、音视频流和开头一秒能否被正常读取。"""
+    if os.path.isfile(path) and os.path.getsize(path) < 128:
+        raise RuntimeError("媒体文件校验失败：文件异常小，无法容纳完整媒体容器")
     result = subprocess.run(
         [
             resolve_ffmpeg_executable(),

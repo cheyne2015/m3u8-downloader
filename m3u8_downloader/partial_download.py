@@ -60,7 +60,7 @@ def save_recovery_snapshot(directory, playlist, source_url):
         key = segment.key
         init = segment.init_section
         segments.append({
-            'url': segment.url, 'duration': segment.duration, 'sequence': segment.sequence,
+            'url': segment.url, 'range': segment.byte_range, 'duration': segment.duration, 'sequence': segment.sequence,
             'key': None if key is None else {
                 'method': key.method, 'uri': key.uri,
                 'iv': key.iv.hex() if key.iv is not None else None,
@@ -86,10 +86,12 @@ def read_partial_preview(directory, playlist, fingerprint):
     marker = json.loads((directory / CACHE_MANIFEST_NAME).read_text(encoding='utf-8'))
     if marker != {'version': 2, 'fingerprint': fingerprint} or playlist_fingerprint(playlist) != fingerprint:
         raise RuntimeError('分片缓存与播放列表不匹配，不能合并')
+    from .recovery import cache_state, unchanged_segment
+    state = cache_state(directory)
     available, missing = [], []
     for index in range(len(playlist.segments)):
         path = directory / f'seg_{index:05d}.ts'
-        (available if path.is_file() and not path.is_symlink() and path.stat().st_size > 0 else missing).append(index)
+        (available if unchanged_segment(path, state) else missing).append(index)
     if not available:
         raise RuntimeError('没有可合并的完整分片；未完成的 .part 文件不会参与合并')
     return PartialDownloadPreview(directory, playlist, tuple(available), tuple(missing), fingerprint)
@@ -122,7 +124,8 @@ def load_partial_preview(tmp_root, output, source_url):
             for record in json.loads(encoded):
                 key, init = record['key'], record['init']
                 segments.append(M3U8Segment(
-                    record['url'], duration=record['duration'], sequence=record['sequence'],
+                    record['url'], byte_range=tuple(record['range']) if record.get('range') else None,
+                    duration=record['duration'], sequence=record['sequence'],
                     key=None if key is None else M3U8Key(
                         key['method'], key['uri'], bytes.fromhex(key['iv']) if key['iv'] is not None else None,
                         base64.b64decode(key['bytes']) if key['bytes'] is not None else None,

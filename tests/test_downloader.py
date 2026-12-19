@@ -676,3 +676,38 @@ def test_real_http_stop_keeps_only_resumable_part(tmp_path):
         server.shutdown()
         server.server_close()
         server_thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("partial", [True, False])
+def test_media_ranges_follow_offsets_even_when_server_ignores_range(tmp_path, partial):
+    from m3u8_downloader.parser import M3U8Parser
+    from m3u8_downloader.downloader import _download_segment_task
+    playlist = M3U8Parser("#EXTM3U\n#EXTINF:2,\n#EXT-X-BYTERANGE:3@2\nhttps://x/a.ts\n"
+                          "#EXTINF:2,\n#EXT-X-BYTERANGE:3\nhttps://x/a.ts").parse()
+
+    class Session:
+        def get(self, url, headers, **kwargs):
+            assert headers["Range"] == "bytes=6-7"
+            if partial:
+                return FakeResponse([b"67"], status=206, headers={"Content-Range": "bytes 6-7/10"})
+            return FakeResponse([b"0123456789"], headers={"Content-Length": "10"})
+
+    out = tmp_path / "seg.ts"
+    (tmp_path / "seg.ts.part").write_bytes(b"5")
+    _download_segment_task(Session(), playlist.segments[1], str(out), 0, 1)
+    assert out.read_bytes() == b"567"
+
+
+@pytest.mark.parametrize("body,kind", [(b"<html>secret", "HTML"), (b'{"id":"secret"}', "JSON"),
+                                       (b"", "空响应"), (b"<?xml secret", "XML")])
+def test_invalid_playlist_diagnosis_hides_response_and_token(tmp_path, monkeypatch, body, kind):
+    logs = []
+    dl = M3U8Downloader("https://cdn.test/video.m3u8?token=secret", str(tmp_path/"out.mp4"),
+                        log_callback=logs.append)
+    monkeypatch.setattr(dl._session, "get", lambda *a, **kw: FakeResponse(
+        [body], headers={"Content-Type": "text/plain; charset=utf-8"}))
+    with pytest.raises(RuntimeError) as caught:
+        dl.download()
+    report = " ".join(logs + [str(caught.value)])
+    assert "HTTP 200" in report and kind in report and "text/plain" in report
+    assert "secret" not in report

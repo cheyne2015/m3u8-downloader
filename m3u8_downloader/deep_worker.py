@@ -120,14 +120,15 @@ def _playlist_response_kind(response) -> str:
     mime = headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if mime in _PLAYLIST_MIMES:
         return "typed"
-    if mime in _SNIFF_MIMES and response.request.resource_type in ("xhr", "fetch"):
+    is_json = mime in ("application/json", "text/json") or mime.endswith("+json")
+    if (mime in _SNIFF_MIMES or is_json) and response.request.resource_type in ("xhr", "fetch"):
         try:
             size = int(headers.get("content-length", ""))
         except (ValueError, TypeError):
             return ""
         # 压缩后大小不能约束解压后的 body，因此不检查压缩响应。
         if 0 < size <= _MAX_SNIFF_BYTES and headers.get("content-encoding", "identity").lower() == "identity":
-            return "sniff"
+            return "json" if is_json else "sniff"
     return ""
 
 
@@ -138,6 +139,51 @@ def _has_playlist_header(body: bytes) -> bool:
     return body.startswith(b"#EXTM3U") and (len(body) == 7 or body[7:8] in (b"\r", b"\n"))
 
 
+def _inspect_small_body(kind, address, body, add):
+    if kind == "sniff":
+        if _has_playlist_header(body):
+            add(address, verified=True)
+        return
+    if len(body) > _MAX_SNIFF_BYTES or b"m3u8" not in body.lower():
+        return
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeError, RecursionError):
+        return
+
+    def walk(value, field="", depth=0):
+        if depth > 10:
+            return
+        if isinstance(value, dict):
+            for key, child in value.items():
+                key = key.lower().replace("_", "").replace("-", "")
+                if key in {"ad", "ads", "advert", "advertisement", "preroll", "recommend",
+                           "recommended", "recommendations", "related", "comments", "playlistads"}:
+                    continue
+                walk(child, key, depth + 1)
+        elif isinstance(value, list):
+            for child in value:
+                walk(child, field, depth + 1)
+        elif isinstance(value, str) and field in {
+                "url", "src", "hls", "hlsurl", "m3u8", "m3u8url", "playurl",
+                "videourl", "streamurl", "file", "sources", "streams", "playurls"}:
+            if (len(value) <= 4096 and value.startswith(("https://", "http://", "/"))
+                    and "m3u8" in value.lower() and not any(c.isspace() for c in value)):
+                add(urljoin(address, value))
+    walk(payload)
+
+
+def _reserve_inspection(kind, address, sniffed):
+    if kind not in ("sniff", "json") or (kind, address) in sniffed:
+        return False
+    # 独立预算，普通接口不能挤占无扩展名清单的检查机会。
+    limit = 16 if kind == "json" else _MAX_SNIFF_RESPONSES
+    if sum(k == kind for k, _ in sniffed) >= limit:
+        return False
+    sniffed.add((kind, address))
+    return True
+
+
 def _inspect_finished_playlist(request, add, sniffed: set) -> None:
     try:
         response = request.response()
@@ -146,10 +192,8 @@ def _inspect_finished_playlist(request, add, sniffed: set) -> None:
         kind = _playlist_response_kind(response)
         if kind == "typed":
             add(response.url, verified=True)
-        elif kind == "sniff" and response.url not in sniffed and len(sniffed) < _MAX_SNIFF_RESPONSES:
-            sniffed.add(response.url)
-            if _has_playlist_header(response.body()):
-                add(response.url, verified=True)
+        elif _reserve_inspection(kind, response.url, sniffed):
+            _inspect_small_body(kind, response.url, response.body(), add)
     except Exception:
         pass
 
@@ -181,10 +225,35 @@ _MIN_COLLECT_MS = 800
 _PAGES_PER_BROWSER = 3
 
 # 每个视频元素只尝试一次静音播放，不点击网页按钮。
+PLAYER_METADATA_SCRIPT = """(() => {
+    const samples = new Map();
+    const excluded = video => video.closest(
+        '.ad-player,.video-ads,.vjs-ad-playing,[data-ad],[data-live="true"],.live-player');
+    window[Symbol.for('m3u8-downloader.exclude')] = excluded;
+    window[Symbol.for('m3u8-downloader.metadata')] = samples;
+    const record = ({target: video}) => {
+        if (!(video instanceof HTMLVideoElement) || excluded(video)) return;
+        const {currentSrc, duration} = video;
+        if (Number.isFinite(duration) && duration > 0 && /^https?:/.test(currentSrc)
+                && (samples.size < 128 || samples.has(currentSrc))) {
+            samples.set(currentSrc, duration);
+        }
+    };
+    document.addEventListener('loadedmetadata', record, true);
+    document.addEventListener('durationchange', record, true);
+})()"""
+
+
 VIDEO_DISCOVERY_SCRIPT = """() => {
+    const history = window[Symbol.for('m3u8-downloader.metadata')];
+    const samples = history ? Array.from(history) : [];
+    if (history) history.clear();
     const key = Symbol.for('m3u8-downloader.discovery.videos');
     const attempted = window[key] || (window[key] = new WeakSet());
     for (const video of document.querySelectorAll('video')) {
+        const exclude = window[Symbol.for('m3u8-downloader.exclude')];
+        if ((!exclude || !exclude(video)) && Number.isFinite(video.duration) && video.duration > 0 &&
+            /^https?:/.test(video.currentSrc)) samples.push([video.currentSrc, video.duration]);
         if (attempted.has(video)) continue;
         attempted.add(video);
         try {
@@ -193,6 +262,7 @@ VIDEO_DISCOVERY_SCRIPT = """() => {
             if (result && typeof result.catch === 'function') result.catch(() => {});
         } catch (_) {}
     }
+    return samples;
 }"""
 
 
@@ -553,7 +623,7 @@ async def _safe_abort_async(route) -> None:
 async def _collect_urls_async(
     browser, url: str, timeout: int, wait_ms: int, proxy: str,
     on_candidate: Callable[[str], None], on_title: Callable[[str], None],
-    browser_headers=None,
+    browser_headers=None, player_times=None,
 ) -> Tuple[List[str], str]:
     """在共享浏览器的独立 context 中提取一个网页。"""
     gate = LoginGate()
@@ -611,10 +681,8 @@ async def _collect_urls_async(
             kind = _playlist_response_kind(response)
             if kind == "typed":
                 add(response.url, verified=True)
-            elif kind == "sniff" and response.url not in sniffed and len(sniffed) < _MAX_SNIFF_RESPONSES:
-                sniffed.add(response.url)
-                if _has_playlist_header(await response.body()):
-                    add(response.url, verified=True)
+            elif _reserve_inspection(kind, response.url, sniffed):
+                _inspect_small_body(kind, response.url, await response.body(), add)
         except Exception:
             pass
 
@@ -627,6 +695,8 @@ async def _collect_urls_async(
         cookies = browser_origin_cookies(url, browser_headers)
         if cookies:
             await context.add_cookies(cookies)
+        if player_times is not None:
+            await context.add_init_script(PLAYER_METADATA_SCRIPT)
         page = await context.new_page()
         page.on("pageerror", gate.observe)
         try:
@@ -677,7 +747,11 @@ async def _collect_urls_async(
                 add(pending_requests.pop(0))
             for frame in page.frames:
                 try:
-                    await frame.evaluate(VIDEO_DISCOVERY_SCRIPT)
+                    samples = await frame.evaluate(VIDEO_DISCOVERY_SCRIPT)
+                    if player_times is not None:
+                        for source, seconds in samples or ():
+                            if isinstance(seconds, (int, float)) and 0 < seconds < 1e8:
+                                player_times[source] = seconds
                 except Exception:
                     continue
             if (
@@ -812,6 +886,7 @@ async def _run_server(args) -> int:
                 async with semaphore:
                     browser_index, browser = await pool.acquire()
                     try:
+                        player_times = {}
                         urls, title = await _collect_urls_async(
                             browser,
                             str(request["url"]),
@@ -825,6 +900,7 @@ async def _run_server(args) -> int:
                             lambda value: _emit_service({
                                 "event": "title", "request_id": request_id, "title": value,
                             }),
+                            player_times=player_times,
                             **({"browser_headers": request["browser_headers"]}
                                if request.get("browser_headers") else {}),
                         )
@@ -832,6 +908,7 @@ async def _run_server(args) -> int:
                         await pool.release(browser_index)
                     _emit_service({
                         "event": "result", "request_id": request_id,
+                        "player_times": {u: player_times[u] for u in urls if u in player_times},
                         "urls": urls, "title": title, "verified_urls": _verified_urls(urls),
                     })
             except asyncio.CancelledError:

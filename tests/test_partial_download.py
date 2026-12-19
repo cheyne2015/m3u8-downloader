@@ -319,3 +319,44 @@ def test_gui_partial_export_requires_confirmation_and_keeps_failed_status(
     assert service.get_task(task.id).download_status is DownloadStatus.PARTIAL_FAILURE
     assert len(list(tmp_path.glob('*内容不完整*.mp4'))) == int(confirm)
     assert len(list((tmp_path / '.tmp').rglob('seg_*.ts'))) == 2
+
+
+def test_retry_replaces_tampered_cached_segment_only(partial_site, tmp_path, media_segment):
+    partial_site["segment"] = media_segment
+    partial_site["failed"] = {2}
+    out = str(tmp_path / "test.mp4")
+    with pytest.raises(RuntimeError):
+        M3U8Downloader(partial_site["url"], out, workers=1, max_retries=0, no_proxy=True).download()
+    cached = next((tmp_path / ".tmp").glob("job-*/seg_00000.ts"))
+    cached.write_bytes(b"truncated")
+    partial_site["failed"].clear()
+    M3U8Downloader(partial_site["url"], out, workers=1, max_retries=0, no_proxy=True).download()
+    assert partial_site["requests"]["/0.ts"] == 2
+    assert partial_site["requests"]["/1.ts"] == 1
+    validate_media_file(out)
+
+
+def test_unreadable_resume_index_does_not_trust_existing_segments(partial_site, tmp_path, media_segment):
+    partial_site["segment"] = media_segment
+    partial_site["failed"] = {2}
+    out = str(tmp_path / "test.mp4")
+    with pytest.raises(RuntimeError):
+        M3U8Downloader(partial_site["url"], out, workers=1, max_retries=0, no_proxy=True).download()
+    state = next((tmp_path / ".tmp").glob("job-*/.segment-state.json"))
+    state.write_bytes(b"{")
+    partial_site["failed"].clear()
+    M3U8Downloader(partial_site["url"], out, workers=1, max_retries=0, no_proxy=True).download()
+    assert partial_site["requests"]["/0.ts"] == 2
+    validate_media_file(out)
+
+
+def test_premerge_repairs_only_changed_segment(partial_site, tmp_path, media_segment):
+    partial_site.update(segment=media_segment, failed=set())
+    def damage_after_transfer(message):
+        if message.startswith("下载完成:"):
+            next(tmp_path.glob(".tmp/job-*/seg_00001.ts")).write_bytes(b"broken")
+    out = str(tmp_path / "test.mp4")
+    M3U8Downloader(partial_site["url"], out, workers=2, no_proxy=True,
+                   log_callback=damage_after_transfer).download()
+    assert [partial_site["requests"][f"/{i}.ts"] for i in range(3)] == [1, 2, 1]
+    validate_media_file(out)

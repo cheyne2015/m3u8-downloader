@@ -462,7 +462,7 @@ def test_retry_failed_items_returns_parent_to_download_queue(tmp_path):
     assert service.get_item(task.id, item.id).status is ItemStatus.WAITING
 
 
-def test_redownload_item_creates_independent_parent_copy(tmp_path):
+def test_redownload_item_reopens_completed_parent(tmp_path):
     repository = SQLiteTaskRepository(tmp_path / "tasks.db")
     task_ids = iter(["original", "copy"])
     item_ids = iter(["original-item", "copy-item"])
@@ -482,12 +482,12 @@ def test_redownload_item_creates_independent_parent_copy(tmp_path):
 
     copied = service.redownload_item(task.id, original_item.id)
 
-    assert copied.id == "copy"
+    assert copied.id == task.id
     assert copied.download_status is DownloadStatus.WAITING
-    assert service.get_task(task.id).download_status is DownloadStatus.COMPLETED
-    assert service.get_item(task.id, original_item.id).output_path == str(output)
+    assert copied.completed_at is None
+    assert output.read_bytes() == b"done"
     copy_item = service.list_items(copied.id)[0]
-    assert copy_item.id == "copy-item"
+    assert not copy_item.output_path
     assert copy_item.source_url == original_item.source_url
     assert copy_item.status is ItemStatus.WAITING
 

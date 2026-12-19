@@ -244,10 +244,10 @@ class TaskService:
 
     def list_logs(
         self, *, task_id: str | None = None, level: str | None = None,
-        after_id: int | None = None,
+        after_id: int | None = None, latest: int | None = None,
     ):
         return self._repository.list_logs(
-            task_id=task_id, level=level, after_id=after_id
+            task_id=task_id, level=level, after_id=after_id, latest=latest
         )
 
     def purge_expired_logs(self) -> int:
@@ -320,6 +320,7 @@ class TaskService:
                 improved = replace(
                     current,
                     label=candidate.label or current.label,
+                    player_duration=candidate.player_duration or current.player_duration,
                     estimated_bytes=(
                         candidate.estimated_bytes
                         if candidate.estimated_bytes is not None else current.estimated_bytes
@@ -342,6 +343,7 @@ class TaskService:
                 status=ItemStatus.UNSELECTED,
                 estimated_bytes=candidate.estimated_bytes,
                 duration_seconds=candidate.duration_seconds,
+                player_duration=candidate.player_duration,
                 segment_count=candidate.segment_count,
                 bandwidth=candidate.bandwidth,
                 valid=candidate.valid,
@@ -580,7 +582,7 @@ class TaskService:
             return self._start_item_locked(task_id, item_id)
 
     def _start_item_locked(self, task_id: str, item_id: str) -> DownloadItem:
-        item = replace(self.get_item(task_id, item_id), status=ItemStatus.DOWNLOADING)
+        item = replace(self.get_item(task_id, item_id), status=ItemStatus.DOWNLOADING, integrity_error="")
         self._repository.save_items([item])
         task = replace(
             self._repository.get_task(task_id),
@@ -634,7 +636,7 @@ class TaskService:
         task = replace(
             self._repository.get_task(task_id),
             download_status=DownloadStatus.WAITING,
-            last_error="",
+            retry_count=0, retry_at=None, last_error="",
             updated_at=self._clock(),
         )
         self._repository.save_many([task])
@@ -644,6 +646,7 @@ class TaskService:
         item = self.get_item(task_id, item_id)
         item = replace(
             item,
+            playlist_duration=progress.get("playlist_duration", item.playlist_duration),
             downloaded_bytes=max(0, int(progress.get(
                 "downloaded", progress.get("total_bytes", item.downloaded_bytes)
             ))),
@@ -656,16 +659,37 @@ class TaskService:
         )
         self._repository.update_item_progress(item)
 
-    def complete_item(self, task_id: str, item_id: str, output_path) -> DownloadItem:
+    def delete_smaller_output(self, task_id, keeper, smaller):
         with self._task_locks[task_id]:
-            return self._complete_item_locked(task_id, item_id, output_path)
+            root = Path(self.get_task(task_id).save_directory).resolve()
+            for item in (keeper, smaller):
+                path = Path(item.output_path)
+                if (item.status is not ItemStatus.COMPLETED or self.get_item(task_id, item.id) != item
+                        or not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(root)
+                        or path.stat().st_size != item.total_bytes):
+                    return
+            target = Path(smaller.output_path)
+            if smaller.total_bytes >= keeper.total_bytes or target.samefile(keeper.output_path):
+                return
+            target.unlink()
+            self._repository.save_items([replace(
+                smaller, status=ItemStatus.SKIPPED, output_path="", valid=False,
+                downloaded_bytes=0, total_bytes=0, progress_percent=0,
+            )])
+            self.add_log(task_id, "信息", "文件", f"实测时长相同，保留 {keeper.output_path}，已彻底删除 {target}")
 
-    def _complete_item_locked(self, task_id: str, item_id: str, output_path) -> DownloadItem:
+    def complete_item(self, task_id: str, item_id: str, output_path, *, duration=None) -> DownloadItem:
+        with self._task_locks[task_id]:
+            return self._complete_item_locked(task_id, item_id, output_path, duration)
+
+    def _complete_item_locked(self, task_id: str, item_id: str, output_path, duration=None) -> DownloadItem:
         previous = self.get_item(task_id, item_id)
         size = os.path.getsize(output_path) if os.path.isfile(output_path) else 0
         item = replace(
             self.get_item(task_id, item_id),
             status=ItemStatus.COMPLETED,
+            duration_seconds=duration or previous.duration_seconds,
+            file_duration=duration, integrity_error="",
             output_path=str(output_path),
             downloaded_bytes=size,
             total_bytes=size,
@@ -694,6 +718,7 @@ class TaskService:
         if (
             task.source_kind is SourceKind.WEB_PAGE
             and task.extraction_status is ExtractionStatus.NOT_REQUIRED
+            and not str(error).startswith("完整性异常")
             and re.search(r"\b(?:400|401|403|404|410)\b", str(error))
         ):
             self.add_log(
@@ -701,7 +726,8 @@ class TaskService:
                 "上次媒体地址已失效，正在自动重新提取原网页",
             )
             return self._restart_legacy_web_redownload(task_id)
-        item = replace(self.get_item(task_id, item_id), status=ItemStatus.FAILED)
+        item = replace(self.get_item(task_id, item_id), status=ItemStatus.FAILED,
+                       integrity_error=str(error) if str(error).startswith("完整性异常") else "")
         self._repository.save_items([item])
         task = replace(
             task,
@@ -816,7 +842,7 @@ class TaskService:
                      f"刷新链接完成：已重新排队 {len(matches)} 个失败项，未匹配 {len(targets) - len(matches)} 个；已完成项保持不变")
         return task
 
-    def schedule_item_retry(self, task_id: str, item_id: str, error: str) -> Task:
+    def schedule_item_retry(self, task_id: str, item_id: str, error: str, *, delay=None) -> Task:
         task = self._repository.get_task(task_id)
         if task.retry_count >= task.settings.task_retries:
             return self.fail_item(task_id, item_id, error)
@@ -827,7 +853,7 @@ class TaskService:
             download_status=DownloadStatus.RETRY_WAIT,
             last_error=str(error),
             retry_count=task.retry_count + 1,
-            retry_at=self._clock() + timedelta(seconds=task.settings.retry_delay_seconds),
+            retry_at=self._clock() + timedelta(seconds=task.settings.retry_delay_seconds if delay is None else delay),
             updated_at=self._clock(),
         )
         self._repository.save_many([task])
@@ -859,10 +885,34 @@ class TaskService:
             promoted.append(task)
         return promoted
 
+    def redownload_items(self, task_id, item_ids):
+        task = self.get_task(task_id)
+        if task.download_status is not DownloadStatus.COMPLETED:
+            return [self._copy_download_item(task, key) for key in item_ids]
+        keys = set(item_ids)
+        items = self.list_items(task_id)
+        if not keys or not keys <= {i.id for i in items if i.status is ItemStatus.COMPLETED}:
+            raise ValueError("请选择已完成的下载项")
+        task = replace(
+            task, download_status=DownloadStatus.WAITING, completed_at=None,
+            retry_count=0, retry_at=None, last_error="", updated_at=self._clock(),
+            settings=replace(task.settings, preserve_completed_paths=True, failed_recovery_ids=()),
+        )
+        items = [
+            replace(i, status=ItemStatus.WAITING, output_path="", downloaded_bytes=0,
+                    playlist_duration=None, file_duration=None,
+                    total_bytes=0, progress_percent=0, speed_bps=0, eta_seconds=0)
+            if i.id in keys else i for i in items
+        ]
+        self._repository.save_many([task], restart_items=items)
+        return [task]
+
     def redownload_item(self, task_id: str, item_id: str) -> Task:
-        """为一个下载项创建独立父任务，原任务及文件保持不变。"""
-        source_task = self._repository.get_task(task_id)
-        source_item = self.get_item(task_id, item_id)
+        """已完成任务原地重排，运行中的任务独立复制。"""
+        return self.redownload_items(task_id, [item_id])[0]
+
+    def _copy_download_item(self, source_task: Task, item_id: str) -> Task:
+        source_item = self.get_item(source_task.id, item_id)
         now = self._clock()
         task = Task(
             id=self._id_factory(),
@@ -894,11 +944,11 @@ class TaskService:
         return task
 
     def redownload_task(self, task_id: str) -> Task:
-        """复制父任务中曾选择的下载项，生成一个快速重新下载任务。"""
+        """已完成任务原地重新排队，保留磁盘文件。"""
         source_task = self._repository.get_task(task_id)
         source_items = [
             item for item in self._repository.list_items(task_id)
-            if item.status is not ItemStatus.UNSELECTED
+            if item.valid and item.status is not ItemStatus.UNSELECTED
         ]
         if not source_items:
             raise ValueError("任务中没有可重新下载的项目")
@@ -906,9 +956,10 @@ class TaskService:
         task = replace(
             source_task,
             settings=replace(source_task.settings, failed_recovery_ids=(), preserve_completed_paths=False),
-            id=self._id_factory(),
+            id=source_task.id if source_task.download_status is DownloadStatus.COMPLETED else self._id_factory(),
             extraction_status=ExtractionStatus.NOT_REQUIRED,
             download_status=DownloadStatus.WAITING,
+            retry_at=None, retry_count=0,
             queue_position=self._repository.next_queue_position(),
             created_at=now,
             updated_at=now,
@@ -921,6 +972,7 @@ class TaskService:
             id=self._item_id_factory(),
             task_id=task.id,
             status=ItemStatus.WAITING,
+            playlist_duration=None, file_duration=None,
             output_path="",
             downloaded_bytes=0,
             total_bytes=0,
@@ -928,11 +980,11 @@ class TaskService:
             speed_bps=0.0,
             eta_seconds=0.0,
         ) for item in source_items]
-        self._repository.add_bundle([task], items)
+        self._save_restart(source_task, task, items)
         return task
 
     def reextract_task(self, task_id: str) -> Task:
-        """从原网页创建独立的重新提取任务，保留原任务及磁盘文件。"""
+        """重新提取原网页，保留磁盘文件。"""
         source_task = self._repository.get_task(task_id)
         if source_task.source_kind is SourceKind.DIRECT_M3U8:
             raise ValueError("直接 m3u8 任务没有原网页可重新提取")
@@ -943,7 +995,7 @@ class TaskService:
         now = self._clock()
         task = replace(
             source_task,
-            id=self._id_factory(),
+            id=source_task.id if source_task.download_status is DownloadStatus.COMPLETED else self._id_factory(),
             extraction_status=ExtractionStatus.WAITING,
             download_status=DownloadStatus.NOT_READY,
             queue_position=self._repository.next_queue_position(),
@@ -956,10 +1008,17 @@ class TaskService:
             selection_mode=SelectionMode.AUTO,
             settings=replace(
                 source_task.settings, allow_content_duplicate=True,
+                failed_recovery_ids=(), preserve_completed_paths=False,
             ),
         )
-        self._repository.add_bundle([task], [])
+        self._save_restart(source_task, task, [])
         return task
+
+    def _save_restart(self, source, task, items):
+        if task.id == source.id:
+            self._repository.save_many([task], restart_items=items)
+        else:
+            self._repository.add_bundle([task], items)
 
     def _restart_legacy_web_redownload(self, task_id: str) -> Task:
         """把旧地址失败的网页重下任务转回网页重新提取流程。"""
@@ -1232,6 +1291,11 @@ class TaskService:
                     if any(item.status is item_status for item in selected):
                         status = parent_status
                         break
+        if status is DownloadStatus.PARTIAL_FAILURE:
+            issue = next((item.integrity_error for item in selected
+                          if item.status is ItemStatus.FAILED and item.integrity_error), "")
+            if issue or task.last_error.startswith("完整性异常"):
+                task = replace(task, last_error=issue)
         now = self._clock()
         task = replace(
             task,
@@ -1395,12 +1459,6 @@ class TaskService:
         task = self._repository.get_task(task_id)
         items = self._repository.list_items(task_id)
         items = self._keep_largest_candidate_per_duration(items)
-        if task.settings.skip_unknown_estimates and task.selection_mode is SelectionMode.AUTO:
-            items = [replace(item, status=ItemStatus.SKIPPED)
-                     if item.valid and item.status in {ItemStatus.UNSELECTED, ItemStatus.WAITING}
-                     and not (item.estimated_bytes or item.total_bytes) and not item.duration_seconds
-                     else item for item in items]
-            self._repository.save_items(items)
         valid_items = [item for item in items if item.valid and item.status is not ItemStatus.SKIPPED]
         if (
             task.selection_mode is SelectionMode.AUTO

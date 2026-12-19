@@ -25,11 +25,12 @@ def test_deep_runtime_build_is_self_contained_and_writes_compatibility_manifest(
 
     assert 'collect_all("playwright")' in spec
     assert "chromium_headless_shell-" in spec
+    assert 'excludes=["*.log"]' in spec
     assert 'name="deep-worker"' in spec
     assert 'name="deep-runtime"' in spec
     assert 'contents_directory="."' in spec
     assert 'prefix=f"browsers/{headless.name}"' in spec
     assert '"protocol_version": 1' in spec
-    assert '"runtime_version": "1.1.8"' in spec
+    assert '"runtime_version": "1.1.10"' in spec
     assert '"service_protocol_version": 2' in spec
     assert '"runtime.json"' in spec

@@ -20,7 +20,11 @@ class DeepServiceError(RuntimeError):
     """常驻深度服务启动或通信失败。"""
 
 
-class _VerifiedPlaylistURL(str):
+class _PlayerURL(str):
+    """保留播放器实测时长，不改变链接本身。"""
+
+
+class _VerifiedPlaylistURL(_PlayerURL):
     verified_playlist = True
 
 
@@ -213,7 +217,14 @@ class DeepWorkerService:
                             if on_candidate:
                                 on_candidate(value)
                     title = str(payload.get("title") or title)
-                    return list(found), title
+                    times = payload.get("player_times") or {}
+                    result = []
+                    for url in found:
+                        if url in times:
+                            url = _VerifiedPlaylistURL(url) if url in verified else _PlayerURL(url)
+                            url.player_duration = times[url]
+                        result.append(url)
+                    return result, title
                 elif event == "cancelled":
                     return list(found), title
                 elif event == "error":

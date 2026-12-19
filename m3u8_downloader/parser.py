@@ -25,6 +25,7 @@ class M3U8Segment:
     key: Optional[M3U8Key] = None
     sequence: int = 0
     init_section: Optional["M3U8InitSection"] = None
+    byte_range: Optional[tuple[int, int]] = None  # 起点、长度
 
 
 @dataclass(frozen=True)
@@ -269,6 +270,7 @@ class M3U8Parser:
         """
         current_key: Optional[M3U8Key] = None
         current_init: Optional[M3U8InitSection] = None
+        pending_range = None
         current_duration: float = 0.0
         media_sequence: int = 0
         total_duration: float = 0.0
@@ -304,6 +306,11 @@ class M3U8Parser:
                         byte_range=range_match.group(1) if range_match else None,
                     )
 
+            elif line.startswith("#EXT-X-BYTERANGE:"):
+                pending_range = re.fullmatch(r"#EXT-X-BYTERANGE:(\d+)(?:@(\d+))?", line)
+                if not pending_range or int(pending_range[1]) <= 0:
+                    raise ValueError("无效的分片字节范围")
+
             elif line.startswith("#EXTINF"):
                 # 解析片段时长
                 dur_match = re.match(r'#EXTINF:([\d.]+)', line)
@@ -317,8 +324,18 @@ class M3U8Parser:
             else:
                 # URL 行
                 url = self._resolve_url(line)
+                interval = None
+                if pending_range:
+                    length, start = pending_range.groups()
+                    if start is None:
+                        prev = playlist.segments[-1] if playlist.segments else None
+                        if not prev or prev.url != url or not prev.byte_range:
+                            raise ValueError("缺少同一资源的前置分片字节范围")
+                        start = sum(prev.byte_range)
+                    interval = (int(start), int(length))
+                    pending_range = None
                 segment = M3U8Segment(
-                    url=url,
+                    url=url, byte_range=interval,
                     duration=current_duration,
                     key=current_key if current_key and current_key.method != "NONE" else None,
                     sequence=media_sequence + segment_index,

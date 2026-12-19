@@ -209,6 +209,7 @@ class Candidate:
     estimate_method: str = "unknown"
     estimate_error: str = ""
     reachable: bool = True
+    player_duration: float | None = None
 
     def apply_estimate(self, est: SizeEstimate) -> None:
         """把估算结果回填到候选字段.
@@ -973,7 +974,9 @@ def _deep_extract_subprocess(
         for raw in raw_urls:
             normalized = _normalize_candidate_url(raw, url, verified=bool(getattr(raw, "verified_playlist", False)))
             if normalized:
-                candidates.append(_new_candidate(normalized, "deep"))
+                candidate = _new_candidate(normalized, "deep")
+                candidate.player_duration = getattr(raw, "player_duration", None)
+                candidates.append(candidate)
         return _dedupe(candidates), title
 
     if browser_headers:

@@ -177,6 +177,9 @@ class TaskCoordinator:
                         record_result(False, "deep" if deep else "normal", LOGIN_REQUIRED_MESSAGE)
                         return task
 
+                # 已记忆的普通模式失效后直接切到深度，避免在同一静态页面重复等待。
+                if mode == "smart" and not deep and mode_index == 0:
+                    break
                 retry_number = attempt_index + 1
                 if attempt_index < 2 and self._is_retryable(last_error):
                     delay = self._retry_delay(task_id, retry_number)
@@ -199,8 +202,9 @@ class TaskCoordinator:
                 continue
             message = str(last_error or "提取失败")
             if mode == "smart":
+                order = "深度模式和普通模式" if attempts[0] else "普通模式和深度模式"
                 message = (
-                    "智能模式提取失败（已依次尝试深度模式和普通模式）。"
+                    f"智能模式提取失败（已依次尝试{order}）。"
                     "该网页可能不使用 m3u8，或需要登录、Referer、Cookie。"
                 )
             self._service.fail_extraction(task_id, message)

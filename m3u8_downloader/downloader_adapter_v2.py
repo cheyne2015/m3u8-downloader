@@ -2,7 +2,9 @@
 
 from pathlib import Path
 
+from m3u8_downloader.resource_control import merge_slot
 from .downloader import M3U8Downloader, PlaylistFetchError, _SpeedLimiter
+from .recovery import refreshed_url, response_status
 from .secrets_v2 import unprotect_secret
 from .cookie_input import apply_cookie_input
 from .youtube import supported_video_url, run_youtube
@@ -129,7 +131,8 @@ class ExistingDownloaderAdapter:
                 arguments.extend(["--limit-rate", str(settings.speed_limit)])
             run_youtube(item.source_url, arguments, stop_event=stop_event, proxy=settings.proxy)
             try:
-                validate_media_file(str(staged))
+                with merge_slot(stop_event, on_log):
+                    validate_media_file(str(staged))
             except Exception:
                 staged.unlink(missing_ok=True)
                 raise
@@ -158,20 +161,18 @@ class ExistingDownloaderAdapter:
                 self._configure_session(downloader, settings, task.source_url)
                 try:
                     return Path(self._run_and_wait(downloader))
-                except PlaylistFetchError as exc:
-                    can_refresh = (
-                        attempt == 0
-                        and exc.status_code == 403
-                        and self._is_web_task(task)
-                    )
-                    if not can_refresh:
+                except Exception as exc:
+                    status = response_status(exc)
+                    if (attempt or status not in {401, 403, 404, 410} or not self._is_web_task(task)
+                            or (stop_event is not None and stop_event.is_set())):
                         raise
-                    on_log("媒体站拒绝访问，正在重新访问来源页后重试一次")
+                    on_log(f"媒体请求返回 HTTP {status}，重新提取来源页一次")
                     refreshed = self._access_refresher(task, stop_event) or []
-                    if len(refreshed) == 1:
-                        fresh_url = getattr(refreshed[0], "url", "")
-                        if fresh_url:
-                            download_url = fresh_url
-                    on_log("来源页访问已刷新，重新请求媒体清单")
+                    matched = refreshed_url(item.source_url, refreshed)
+                    if matched is None:
+                        on_log("刷新后未能唯一匹配原下载项，保留原地址及分片")
+                        raise
+                    download_url = matched
+                    on_log("已匹配原下载项，重新请求媒体清单")
         finally:
             self._global_pool.release()

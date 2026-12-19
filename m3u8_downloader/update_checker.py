@@ -29,6 +29,8 @@ class ReleaseInfo:
     main_download: str = ""
     deep_version: str = ""
     deep_download: str = ""
+    main_digest: str = ""
+    deep_digest: str = ""
 
 
 def installed_deep_version(program_directory: Path) -> str | None:
@@ -102,19 +104,22 @@ class UpdateChecker:
             if not url.startswith("https://github.com/cheyne2015/m3u8-downloader/"):
                 raise ValueError("发布页地址无效")
             main_download = deep_download = deep_version = ""
+            main_digest = deep_digest = ""
             base = f"https://github.com/cheyne2015/m3u8-downloader/releases/download/{payload['tag_name']}/"
             for asset in payload.get("assets") or []:
                 name = asset.get("name", "")
                 address = asset.get("browser_download_url", "")
                 if address != base + name:
                     continue
+                raw = str(asset.get("digest") or "")
+                digest = raw[7:] if re.fullmatch(r"sha256:[a-f0-9]{64}", raw) else ""
                 if name == f"m3u8-downloader-{version}-windows-x64.zip":
-                    main_download = address
+                    main_download, main_digest = address, digest
                 match = re.fullmatch(r"m3u8-downloader-deep-runtime-(\d+(?:\.\d+)+)-windows-x64\.zip", name)
                 if match and (not deep_version or is_newer_version(match[1], deep_version)):
-                    deep_version, deep_download = match[1], address
+                    deep_version, deep_download, deep_digest = match[1], address, digest
             return ReleaseInfo(version, url, str(payload.get("name") or "").strip(),
-                               main_download, deep_version, deep_download)
+                               main_download, deep_version, deep_download, main_digest, deep_digest)
         except Exception as exc:
             api_error = exc
 

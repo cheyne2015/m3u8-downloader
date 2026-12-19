@@ -204,6 +204,8 @@ QSpinBox::down-arrow {{ image: url(\"{down}\"); width: 12px; height: 8px; }}
 def _task_status(task: Task) -> str:
     if task.login_required:
         return "需要登录"
+    if task.download_status is DownloadStatus.PARTIAL_FAILURE and task.last_error.startswith("完整性异常"):
+        return "完整性异常"
     if task.last_error.startswith("疑似重复内容:"):
         return "待处理"
     extraction = {
@@ -625,7 +627,6 @@ class NewTaskDialog(QDialog):
             return
         task_settings = TaskSettings(
             auto_download_threshold=app_settings.auto_download_threshold,
-            skip_unknown_estimates=app_settings.skip_unknown_estimates,
             extraction_mode=self.extraction_mode.currentData(),
             proxy=self.proxy_edit.text().strip(),
             referer=self.referer_edit.text().strip(),
@@ -669,8 +670,6 @@ class TaskSettingsDialog(QDialog):
         form = QFormLayout()
         self.threshold = QSpinBox(); self.threshold.setRange(1, 20)
         self.threshold.setValue(task.settings.auto_download_threshold)
-        self.skip_unknown = QCheckBox("大小和时长都未知时默认跳过")
-        self.skip_unknown.setChecked(task.settings.skip_unknown_estimates)
         self.threads = QSpinBox(); self.threads.setRange(1, 32)
         self.threads.setValue(task.settings.segment_threads)
         self.request_retries = QSpinBox(); self.request_retries.setRange(0, 10)
@@ -706,7 +705,6 @@ class TaskSettingsDialog(QDialog):
             ("登录信息", self.cookie),
         ]:
             form.addRow(label, widget)
-        form.addRow("", self.skip_unknown)
         root.addLayout(form)
         actions = QHBoxLayout(); actions.addStretch()
         cancel = QPushButton("取消"); cancel.clicked.connect(self.reject)
@@ -731,7 +729,6 @@ class TaskSettingsDialog(QDialog):
             self._original,
             extraction_mode=self.extraction_mode.currentData(),
             auto_download_threshold=self.threshold.value(),
-            skip_unknown_estimates=self.skip_unknown.isChecked(),
             segment_threads=self.threads.value(),
             request_retries=self.request_retries.value(),
             task_retries=self.task_retries.value(),
@@ -751,7 +748,8 @@ class MainWindow(QMainWindow):
         self._login_prompt_box = None
         self._log_session_start_id = self._service.latest_log_id()
         self._log_render_key = None
-        self._log_rendered_ids: list[int] = []
+        self._last_rendered_log = self._log_session_start_id
+        self._log_task_names = {}
         self._skip_delete_task_confirmation = False
         self._skip_permanent_delete_confirmation = False
         self._session_close_action: str | None = None
@@ -1071,7 +1069,6 @@ class MainWindow(QMainWindow):
         self.extraction_mode_combo.addItem("仅普通模式", "normal")
         self.threshold_spin = QSpinBox()
         self.threshold_spin.setRange(1, 20)
-        self.skip_unknown_check = QCheckBox("大小和时长都未知时默认跳过（新任务）")
         self.notification_check = QCheckBox("父任务全部完成时显示 Windows 通知")
         self.close_rule_enabled_check = QCheckBox("启用关闭规则")
         self.close_rule_combo = QComboBox()
@@ -1095,7 +1092,6 @@ class MainWindow(QMainWindow):
         self.retry_delay_spin.setSuffix(" 秒")
         behavior_form.addRow("网页提取模式", self.extraction_mode_combo)
         behavior_form.addRow("自动下载候选阈值", self.threshold_spin)
-        behavior_form.addRow("", self.skip_unknown_check)
         behavior_form.addRow("单次网络请求重试", self.request_retries_spin)
         behavior_form.addRow("任务级自动重试", self.task_retries_spin)
         behavior_form.addRow("任务重试等待", self.retry_delay_spin)
@@ -1195,7 +1191,6 @@ class MainWindow(QMainWindow):
         self.download_limit_spin.setValue(settings.download_task_limit)
         self.extraction_limit_spin.setValue(settings.extraction_task_limit)
         self.threshold_spin.setValue(settings.auto_download_threshold)
-        self.skip_unknown_check.setChecked(settings.skip_unknown_estimates)
         self.segment_threads_spin.setValue(settings.segment_threads)
         self.global_speed_spin.setValue(settings.global_speed_limit // 1024 // 1024)
         self.request_retries_spin.setValue(settings.request_retries)
@@ -1266,7 +1261,6 @@ class MainWindow(QMainWindow):
             download_task_limit=self.download_limit_spin.value(),
             extraction_task_limit=self.extraction_limit_spin.value(),
             auto_download_threshold=self.threshold_spin.value(),
-            skip_unknown_estimates=self.skip_unknown_check.isChecked(),
             extraction_mode=self.extraction_mode_combo.currentData(),
             segment_threads=self.segment_threads_spin.value(),
             global_speed_limit=self.global_speed_spin.value() * 1024 * 1024,
@@ -1425,6 +1419,15 @@ class MainWindow(QMainWindow):
             box.setWindowTitle("发现新版本")
             box.setText("\n".join(updates))
             box.setInformativeText("下载后请退出程序，再将对应压缩包解压到安装位置。")
+            assets = []
+            if main_update:
+                assets.append((release.main_download, getattr(release, "main_digest", ""), False))
+            if deep_update:
+                assets.append((release.deep_download, getattr(release, "deep_digest", ""), True))
+            install = None
+            if getattr(sys, "frozen", False) and all(url and digest for url, digest, _ in assets):
+                install = box.addButton("校验并安装更新", QMessageBox.ButtonRole.ActionRole)
+                box.setInformativeText("自动安装将先下载并校验更新包，确认后退出并重启。也可单独下载。")
             downloads = {}
             if main_update and release.main_download:
                 downloads[box.addButton("下载主程序", QMessageBox.ButtonRole.ActionRole)] = release.main_download
@@ -1433,7 +1436,14 @@ class MainWindow(QMainWindow):
             open_release = box.addButton("打开下载页面", QMessageBox.ButtonRole.AcceptRole)
             box.addButton("稍后", QMessageBox.ButtonRole.RejectRole)
             box.exec()
-            if box.clickedButton() is open_release:
+            if install is not None and box.clickedButton() is install:
+                from .install_update import prepare
+                self.check_update_button.setEnabled(False)
+                self.update_status_label.setText("正在下载并校验更新包……")
+                version = release.version if main_update else __version__
+                self._run_in_background(lambda: prepare(directory, assets),
+                    lambda work, error: self._install_ready(work, error, version))
+            elif box.clickedButton() is open_release:
                 QDesktopServices.openUrl(QUrl(release.url))
             elif address := downloads.get(box.clickedButton()):
                 QDesktopServices.openUrl(QUrl(address))
@@ -1446,6 +1456,27 @@ class MainWindow(QMainWindow):
                     QMessageBox.information(self, "检查更新", "主程序已经是最新版本。未能确认深度组件的最新版本。")
                 else:
                     QMessageBox.information(self, "检查更新", "主程序和深度组件已经是最新版本。")
+
+    def _install_ready(self, work, error, version):
+        from .install_update import launch
+        self.check_update_button.setEnabled(True)
+        if error:
+            self.update_status_label.setText("更新未安装，原版本未改变")
+            QMessageBox.warning(self, "更新失败", error)
+            return
+        self.update_status_label.setText("更新包校验通过")
+        if QMessageBox.question(self, "安装更新", "立即安全退出并安装更新？程序会在验证通过后重新打开。"
+                                ) != QMessageBox.StandardButton.Yes:
+            import shutil
+            shutil.rmtree(work, ignore_errors=True)
+            self.update_status_label.setText("已取消安装")
+            return
+        try:
+            launch(work, version)
+        except OSError as exc:
+            QMessageBox.warning(self, "无法启动安装", str(exc))
+            return
+        self.request_exit()
 
     def _apply_theme(self, theme: str) -> None:
         if theme == "system":
@@ -1538,6 +1569,10 @@ class MainWindow(QMainWindow):
         header_layout.addWidget(self.log_scope_combo)
         header_layout.addWidget(self.log_level_combo)
         header_layout.addStretch()
+        self.export_diagnostics_button = QPushButton("导出诊断")
+        self.export_diagnostics_button.setToolTip("导出匿名任务状态与最近 300 条事件分类，不含原始日志")
+        self.export_diagnostics_button.clicked.connect(self._export_diagnostics)
+        header_layout.addWidget(self.export_diagnostics_button)
         self.clear_logs_button = QPushButton("清空日志")
         self.clear_logs_button.clicked.connect(self._clear_current_session_logs)
         header_layout.addWidget(self.clear_logs_button)
@@ -1611,7 +1646,6 @@ class MainWindow(QMainWindow):
         app_settings = self._service.load_app_settings()
         settings = TaskSettings(
             auto_download_threshold=app_settings.auto_download_threshold,
-            skip_unknown_estimates=app_settings.skip_unknown_estimates,
             extraction_mode=app_settings.extraction_mode,
             segment_threads=app_settings.segment_threads,
             request_retries=app_settings.request_retries,
@@ -1682,9 +1716,13 @@ class MainWindow(QMainWindow):
         }
         query = self.search_edit.text().strip().lower() if hasattr(self, "search_edit") else ""
         tasks = self._service.list_tasks()
+        names = {task.id: task.name for task in tasks}
+        if self._log_task_names.keys() - names.keys():
+            self._log_render_key = None
+        self._log_task_names = names
         all_task_items = self._service.list_all_items()
         speeds = self._speed_tracker.update([item for items in all_task_items.values() for item in items])
-        all_task_items = {task_id: [replace(item, speed_bps=speeds[item.id]) for item in items]
+        all_task_items = {task_id: [item if item.speed_bps == speeds[item.id] else replace(item, speed_bps=speeds[item.id]) for item in items]
                           for task_id, items in all_task_items.items()}
         self._task_item_snapshot = all_task_items
         task_items_by_id = {
@@ -2102,18 +2140,18 @@ class MainWindow(QMainWindow):
                 display_name,
                 estimate,
                 (
-                    "文件缺失"
+                    "完整性异常"
+                    if item.status is ItemStatus.FAILED and item.integrity_error
+                    else "文件缺失"
                     if item.status.value == "completed" and item.output_path
                     and not Path(item.output_path).is_file()
                     else "同时间已保留更大项"
-                    if duplicate_duration
-                    else "大小/时长未知，已跳过"
-                    if task.settings.skip_unknown_estimates and item.status is ItemStatus.SKIPPED
-                    and not (item.estimated_bytes or item.total_bytes) and not item.duration_seconds
+                    if duplicate_duration or (not item.valid and item.status is ItemStatus.SKIPPED)
                     else _ITEM_STATUS_TEXT[item.status.value]
                 ),
                 (
-                    f"{max(0, min(100, progress_value))}%"
+                    ("分片已收齐，校验失败" if item.integrity_error and progress_value >= 100
+                     else f"{max(0, min(100, progress_value))}%")
                     + (f" · {_format_bytes(item.speed_bps)}/秒" if item.speed_bps else "")
                     + (f" · 剩余 {_format_duration(item.eta_seconds)}" if item.eta_seconds else "")
                 ),
@@ -2132,6 +2170,15 @@ class MainWindow(QMainWindow):
                         )
                     else:
                         cell.setFlags(cell.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
+                if column == 2 and item.status is ItemStatus.FAILED and item.integrity_error:
+                    cell.setToolTip(item.integrity_error)
+                if column == 1:
+                    cell.setToolTip("\n".join(
+                        f"{name}：{_format_duration(value) if value else '未知'}"
+                        for name, value in (("网页播放器", item.player_duration),
+                                            ("下载清单", item.playlist_duration),
+                                            ("本地文件", item.file_duration))
+                    ))
                 self.item_table.setItem(row, column, cell)
         self._updating_item_table = False
         self._refresh_selection_controls()
@@ -2141,6 +2188,14 @@ class MainWindow(QMainWindow):
             f"保存位置：{task.save_directory}\n"
             f"创建时间：{task.created_at:%Y-%m-%d %H:%M:%S}"
         )
+        if task.download_status is DownloadStatus.RETRY_WAIT and task.retry_at:
+            info_text += (f"\n自动重试 {task.retry_count}/{task.settings.task_retries}"
+                          f" · 预计 {task.retry_at:%H:%M:%S} 恢复，等待期间不占下载名额")
+        for failed in items:
+            if failed.status is ItemStatus.FAILED and failed.integrity_error:
+                reason = failed.integrity_error.partition("，已保留分片和异常文件 ")[0]
+                info_text += (f"\n下载项 {failed.output_index} · {reason}\n"
+                              "可重试失败项，或右键下载项从更多操作另存异常文件。")
         if self.info_view.toPlainText() != info_text:
             self.info_view.setPlainText(info_text)
         self._detail_render_state = render_state
@@ -2171,10 +2226,7 @@ class MainWindow(QMainWindow):
         task = self._service.get_task(task_id) if task is None else task
         overrides = self._item_check_overrides.setdefault(task_id, {})
         for item in items:
-            default = (self._can_check_item(item) and item.status is not ItemStatus.SKIPPED
-                       and not (task.settings.skip_unknown_estimates
-                                and task.source_kind.value == "web_page"
-                                and not (item.estimated_bytes or item.total_bytes) and not item.duration_seconds))
+            default = self._can_check_item(item) and item.status is not ItemStatus.SKIPPED
             if overrides.get(item.id, default):
                 checks.add(item.id)
             else:
@@ -2463,13 +2515,15 @@ class MainWindow(QMainWindow):
         level = None
         if hasattr(self, "log_level_combo") and self.log_level_combo.currentData() != "all":
             level = self.log_level_combo.currentData()
-        entries = self._service.list_logs(
-            task_id=selected_task_id or None,
-            level=level,
-            after_id=self._log_session_start_id,
-        )
-        task_names = {task.id: task.name for task in self._service.list_tasks()}
         render_key = (selected_task_id or None, level, show_all, self._log_session_start_id)
+        append = render_key == self._log_render_key
+        entries = self._service.list_logs(
+            task_id=selected_task_id or None, level=level,
+            after_id=self._last_rendered_log if append else self._log_session_start_id,
+        )
+        if append and not entries:
+            return
+        task_names = self._log_task_names
         lines = [
             f"{entry.created_at:%H:%M:%S}  [{entry.level}] "
             f"[{entry.category}]  "
@@ -2477,19 +2531,11 @@ class MainWindow(QMainWindow):
             f"{entry.message}"
             for entry in entries
         ]
-        entry_ids = [entry.id for entry in entries]
-        prefix_matches = (
-            render_key == self._log_render_key
-            and entry_ids[:len(self._log_rendered_ids)] == self._log_rendered_ids
-        )
-        if not prefix_matches:
+        self._last_rendered_log = entries[-1].id if entries else self._log_session_start_id
+        if not append:
             self.log_view.setPlainText("\n".join(lines))
             self._log_render_key = render_key
-            self._log_rendered_ids = entry_ids
             self._scroll_logs_to_latest()
-            return
-        new_lines = lines[len(self._log_rendered_ids):]
-        if not new_lines:
             return
         scroll_bar = self.log_view.verticalScrollBar()
         old_scroll = scroll_bar.value()
@@ -2501,20 +2547,41 @@ class MainWindow(QMainWindow):
         append_cursor.movePosition(QTextCursor.MoveOperation.End)
         if self.log_view.document().characterCount() > 1:
             append_cursor.insertBlock()
-        append_cursor.insertText("\n".join(new_lines))
+        append_cursor.insertText("\n".join(lines))
         selected_cursor.setPosition(anchor)
         selected_cursor.setPosition(position, QTextCursor.MoveMode.KeepAnchor)
         self.log_view.setTextCursor(selected_cursor)
-        self._log_rendered_ids = entry_ids
         if was_at_bottom:
             self._scroll_logs_to_latest()
         else:
             scroll_bar.setValue(old_scroll)
 
+    def _export_diagnostics(self) -> None:
+        from .diagnostics import report
+        task_id = None
+        if self.log_scope_combo.currentData() != "all":
+            task_id = getattr(self, "_detail_task_id", "")
+            if not task_id:
+                self._show_feedback("请先选中任务或切换到全部任务")
+                return
+        level = self.log_level_combo.currentData()
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出脱敏诊断报告", "下载器诊断报告.txt", "文本文件 (*.txt)")
+        if not path:
+            return
+        try:
+            content = report(self._service, task_id, None if level == "all" else level,
+                             self._log_session_start_id)
+            Path(path).write_text(content, encoding="utf-8-sig")
+        except (OSError, KeyError):
+            self._show_feedback("导出失败，请检查任务是否存在及保存位置是否可写")
+            return
+        self._show_feedback("已导出脱敏诊断报告")
+
     def _clear_current_session_logs(self) -> None:
         self._log_session_start_id = self._service.latest_log_id()
         self._log_render_key = None
-        self._log_rendered_ids = []
+        self._last_rendered_log = self._log_session_start_id
         self._refresh_logs()
         self._show_feedback("已清空本次运行显示的日志")
 
@@ -2950,6 +3017,8 @@ class MainWindow(QMainWindow):
         if can_export or can_repair:
             more = menu.addMenu("更多操作")
             if can_export:
+                if self._retained_media(item):
+                    more.addAction("另存异常文件", lambda: self._save_retained_media(item))
                 more.addAction(
                     "合并已下载片段", lambda: self._preview_partial_item(task_id, item.id),
                 )
@@ -2999,9 +3068,36 @@ class MainWindow(QMainWindow):
             for item_id in item_ids:
                 (controller.pause_item if controller else self._service.pause_item)(task_id, item_id)
         else:
-            for item_id in item_ids:
-                self._service.redownload_item(task_id, item_id)
+            self._service.redownload_items(task_id, item_ids)
         self._after_task_action(task_id, f"已处理 {len(item_ids)} 个下载项")
+
+    @staticmethod
+    def _retained_media(item):
+        import re
+        _, marker, raw = item.integrity_error.partition("，已保留分片和异常文件 ")
+        if not marker or not item.output_path:
+            return None
+        try:
+            root = Path(item.output_path).resolve().parent / ".tmp"
+            path = Path(raw).resolve(strict=True)
+            if (path.parent.parent == root and path.name == "incomplete.mp4"
+                    and re.fullmatch(r"job-[a-f0-9]{16}-[a-f0-9]{8}", path.parent.name)
+                    and path.is_file()):
+                return path
+        except (OSError, RuntimeError, ValueError):
+            return None
+
+    def _save_retained_media(self, item):
+        from PySide6.QtCore import QFile
+        source = self._retained_media(item)
+        if not source:
+            self._show_feedback("异常文件已移除，请重试下载")
+            return
+        default = Path(item.output_path).with_suffix(".不完整.mp4")
+        name, _ = QFileDialog.getSaveFileName(self, "另存异常文件", str(default), "视频 (*.mp4)")
+        if name:
+            saved = QFile.copy(str(source), name)
+            self._show_feedback("已另存，任务仍可重试" if saved else "未保存，请检查空间并选择新文件名")
 
     def _preview_partial_item(self, task_id, item_id):
         controller = getattr(self, 'background_controller', None)
@@ -3147,7 +3243,7 @@ class MainWindow(QMainWindow):
 
     def _redownload_item(self, task_id: str, item_id: str) -> None:
         copied = self._service.redownload_item(task_id, item_id)
-        self._after_task_action(copied.id, "已创建重新下载任务")
+        self._after_task_action(copied.id, "已加入重新下载队列")
         self._switch_view(0)
 
     @staticmethod
@@ -3192,29 +3288,29 @@ class MainWindow(QMainWindow):
 
     def _redownload_task(self, task_id: str) -> None:
         copied = self._service.redownload_task(task_id)
-        self._after_task_action(copied.id, "已创建重新下载任务")
+        self._after_task_action(copied.id, "已加入重新下载队列")
         self._switch_view(0)
 
     def _redownload_tasks(self, tasks: list[Task]) -> None:
         copies = [self._service.redownload_task(task.id) for task in tasks]
         for copied in copies:
-            self._service.add_log(copied.id, "信息", "任务", "已创建重新下载任务")
+            self._service.add_log(copied.id, "信息", "任务", "已加入重新下载队列")
         self._switch_view(0)
         self._show_feedback(f"已创建 {len(copies)} 个重新下载任务")
 
     def _reextract_task_copy(self, task_id: str) -> None:
         copied = self._service.reextract_task(task_id)
-        self._service.add_log(copied.id, "信息", "提取", "已创建重新提取任务")
+        self._service.add_log(copied.id, "信息", "提取", "已加入重新提取队列")
         self.refresh_tasks()
         self._switch_view(0)
         self._show_task_by_id(copied.id)
-        self._show_feedback("已创建重新提取任务")
+        self._show_feedback("已加入重新提取队列")
 
     def _reextract_task_copies(self, tasks: list[Task]) -> None:
         copies = [self._service.reextract_task(task.id) for task in tasks]
         for copied in copies:
             self._service.add_log(
-                copied.id, "信息", "提取", "已创建重新提取任务",
+                copied.id, "信息", "提取", "已加入重新提取队列",
             )
         self.refresh_tasks()
         self._switch_view(0)

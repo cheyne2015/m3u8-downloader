@@ -165,7 +165,7 @@ def test_web_task_refreshes_page_access_once_after_playlist_403(tmp_path):
         downloader_factory=FakeDownloader,
         access_refresher=lambda task, stop_event: (
             calls.append(task.source_url),
-            [Candidate("https://cdn.example/fresh.m3u8")],
+            [Candidate("https://cdn.example/video.m3u8?token=fresh")],
         )[1],
     ).download(
         task,
@@ -181,7 +181,7 @@ def test_web_task_refreshes_page_access_once_after_playlist_403(tmp_path):
     assert calls == [task.source_url]
     assert requested_urls == [
         "https://cdn.example/video.m3u8",
-        "https://cdn.example/fresh.m3u8",
+        "https://cdn.example/video.m3u8?token=fresh",
     ]
 
 

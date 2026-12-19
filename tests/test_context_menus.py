@@ -484,3 +484,38 @@ def test_parent_locates_actual_output_or_falls_back_to_save_directory(
         assert opened == []
         assert len(launches) == 1
         assert launches[0][-2:] == ('/select,', str(paths[0] if case == 'single' else paths[0].parent))
+
+
+def test_incomplete_file_can_be_saved_without_completing_task(menu_window, tmp_path, monkeypatch):
+    window, service = menu_window
+    task = service.create_tasks(CreateTaskRequest(
+        addresses='https://example.test/media.m3u8', save_directory=str(tmp_path)))[0]
+    item = service.prepare_output_paths(task.id, OutputPlanner())[0]
+    partial = tmp_path / '.tmp' / 'job-0123456789abcdef-12345678' / 'incomplete.mp4'
+    partial.parent.mkdir(parents=True)
+    partial.write_bytes(b'partial')
+    service.fail_item(task.id, item.id, f'完整性异常：时长不足，已保留分片和异常文件 {partial}')
+    window.refresh_tasks()
+    window.task_list.setCurrentRow(0)
+    assert "时长不足" in window.info_view.toPlainText()
+    actions = capture_menu(monkeypatch)
+    cell = window.item_table.item(0, 0)
+    window.item_table.customContextMenuRequested.emit(window.item_table.visualItemRect(cell).center())
+    more = next(entry.menu() for entry in actions if entry.text() == "更多操作")
+    target = tmp_path / "partial.mp4"
+    monkeypatch.setattr("m3u8_downloader.gui_v2.QFileDialog.getSaveFileName", lambda *_: (str(target), ""))
+    next(a for a in more.actions() if a.text() == "另存异常文件").trigger()
+    assert target.read_bytes() == partial.read_bytes()
+    assert service.get_task(task.id).download_status is not DownloadStatus.COMPLETED
+
+
+def test_retry_wait_displays_next_attempt_and_budget(menu_window, tmp_path):
+    window, service = menu_window
+    task = service.create_tasks(CreateTaskRequest(
+        addresses='https://example.test/media.m3u8', save_directory=str(tmp_path)))[0]
+    item = service.prepare_output_paths(task.id, OutputPlanner())[0]
+    waiting = service.schedule_item_retry(task.id, item.id, "网络超时")
+    window.refresh_tasks()
+    window.task_list.setCurrentRow(0)
+    assert waiting.retry_at.strftime("%H:%M:%S") in window.info_view.toPlainText()
+    assert "自动重试 1/" in window.info_view.toPlainText()

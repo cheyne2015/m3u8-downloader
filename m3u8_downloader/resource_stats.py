@@ -84,7 +84,9 @@ class RuntimeStatisticsTracker:
         if self._last_total is not None and current > self._last_total:
             self._session_total += current - self._last_total
         self._last_total = current
+        from .resource_control import observe_memory
         cpu, memory = self._resource_provider()
+        observe_memory(memory)
         return RuntimeStatistics(
             speed_bps=max(0.0, float(speed_bps)),
             session_downloaded_bytes=self._session_total,

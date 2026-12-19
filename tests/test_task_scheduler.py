@@ -117,3 +117,14 @@ def test_move_to_front_persists_and_changes_next_waiting_task(tmp_path):
     assert [task.id for task in restored] == ["three", "one", "two"]
     plan = TaskScheduler().plan(restored, download_limit=1, extraction_limit=3)
     assert plan.start_download == ("three",)
+
+
+def test_pause_and_retry_wait_release_capacity_while_merging_still_counts(tmp_path):
+    service = TaskService(SQLiteTaskRepository(tmp_path / "tasks.db"))
+    tasks = service.create_tasks(CreateTaskRequest(
+        addresses="\n".join(f"https://cdn.test/{i}.m3u8" for i in range(6)),
+        save_directory=str(tmp_path)))
+    states = [DownloadStatus.PAUSED, DownloadStatus.RETRY_WAIT, DownloadStatus.MERGING]
+    queue = [replace(t, download_status=s) for t, s in zip(tasks, states)] + tasks[3:]
+    plan = TaskScheduler().plan(queue, download_limit=3, extraction_limit=1)
+    assert plan.start_download == (tasks[3].id, tasks[4].id)

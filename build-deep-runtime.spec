@@ -55,14 +55,14 @@ runtime = COLLECT(
     exe,
     a.binaries,
     a.datas,
-    Tree(str(headless), prefix=f"browsers/{headless.name}"),
+    Tree(str(headless), prefix=f"browsers/{headless.name}", excludes=["*.log"]),
     strip=False,
     upx=False,
     name="deep-runtime",
 )
 
 manifest = {
-    "runtime_version": "1.1.8",
+    "runtime_version": "1.1.10",
     "login_detection_version": 1,
     "browser_session_version": 2,
     "protocol_version": 1,

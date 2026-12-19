@@ -1,16 +1,24 @@
 """父任务内部串行下载协调。"""
 
 import threading
+import time
 import errno
 import os
 import uuid
 from dataclasses import replace
 from pathlib import Path
 
+from m3u8_downloader.resource_control import merge_slot
 from .models import ItemStatus
+from . import media_review
+from ..recovery import response_status
 from .output import OutputPlanner
 from .disk_space import DiskSpaceGuard
 from ..merger import validate_media_file
+
+
+class _MissingOutput(RuntimeError):
+    retryable = True
 
 
 class _InsufficientDiskSpace(RuntimeError):
@@ -29,6 +37,7 @@ class DownloadCoordinator:
 
     def run_parent(self, task_id: str, stop_event=None, on_log=lambda _message: None):
         stop_event = stop_event or threading.Event()
+        measured = {}
         self._service.prepare_output_paths(task_id, self._planner)
         task = self._service.get_task(task_id)
         waiting_items = [
@@ -51,8 +60,20 @@ class DownloadCoordinator:
             item = self._service.start_item(task_id, waiting[0].id)
             task = self._service.get_task(task_id)
             try:
+                pending = {}
+                next_write = 0.0
+                last_bytes = 0
+
                 def report_progress(progress, item_id=item.id):
-                    self._service.update_item_progress(task_id, item_id, progress)
+                    nonlocal next_write, last_bytes
+                    pending.update(progress)
+                    now = time.monotonic()
+                    count = pending.get("downloaded", pending.get("total_bytes", 0))
+                    if now < next_write and count - last_bytes < 32 * 1024 * 1024 and pending.get("percent", 0) < 100:
+                        return
+                    self._service.update_item_progress(task_id, item_id, pending)
+                    pending.clear()
+                    next_write, last_bytes = now + 0.25, count
                     remaining = [
                         replace(
                             candidate,
@@ -68,15 +89,24 @@ class DownloadCoordinator:
                             live_decision.free_bytes, live_decision.required_bytes
                         )
 
-                output = self._downloader.download(
-                    task,
-                    item,
-                    Path(item.output_path),
-                    stop_event=stop_event,
-                    on_progress=report_progress,
-                    on_log=on_log,
-                )
-                self._service.complete_item(task_id, item.id, output)
+                try:
+                    output = self._downloader.download(
+                        task,
+                        item,
+                        Path(item.output_path),
+                        stop_event=stop_event,
+                        on_progress=report_progress,
+                        on_log=on_log,
+                    )
+                finally:
+                    if pending:
+                        self._service.update_item_progress(task_id, item.id, pending)
+                if not output or not Path(output).is_file() or not Path(output).stat().st_size:
+                    raise _MissingOutput("下载未生成有效文件")
+                seconds = media_review.duration(output)
+                completed = self._service.complete_item(task_id, item.id, output, duration=seconds)
+                if seconds:
+                    measured[completed.id] = seconds
             except Exception as exc:
                 if stop_event.is_set():
                     break
@@ -93,27 +123,60 @@ class DownloadCoordinator:
                     )
                     on_log("磁盘已写满，任务已自动暂停")
                     break
-                backup = self._service.activate_same_duration_backup(
-                    task_id, item.id,
-                )
-                if backup is not None:
-                    on_log(
-                        f"首选候选未完成：{exc}；已自动切换同时间备用链接 "
-                        f"{backup.source_url}"
-                    )
-                    continue
-                if self._is_retryable(exc):
-                    retrying = self._service.schedule_item_retry(task_id, item.id, str(exc))
+                status = response_status(exc)
+                if status:
+                    reason = {401: "需验证身份", 403: "访问被拒绝，请核对授权或链接",
+                              404: "资源不存在", 410: "链接已失效", 429: "站点限流",
+                              408: "请求超时"}.get(status, "请求失败")
+                    on_log(f"下载项 {item.output_index} {reason}，HTTP {status}")
+                elif "无效播放列表" in str(exc):
+                    on_log("响应不是有效播放列表，请核对媒体地址及登录状态")
+                if self._is_retryable(exc) and task.retry_count < task.settings.task_retries:
+                    factor = 2 ** min(3, task.retry_count + int(status == 429))
+                    delay = task.settings.retry_delay_seconds * factor
+                    retrying = self._service.schedule_item_retry(task_id, item.id, str(exc), delay=delay)
                     if retrying.download_status.value == "retry_wait":
-                        on_log(
-                            f"下载暂时失败，将在 {task.settings.retry_delay_seconds} 秒后自动重试"
-                        )
+                        on_log(f"下载暂时失败，将在 {delay} 秒后自动重试"
+                               f"（{retrying.retry_count}/{task.settings.task_retries}）")
                         break
-                else:
-                    self._service.fail_item(task_id, item.id, str(exc))
+                backup = self._service.activate_same_duration_backup(task_id, item.id)
+                if backup is not None:
+                    on_log(f"原候选未完成，已切换同时间备用下载项 {backup.output_index}")
+                    continue
+                self._service.fail_item(task_id, item.id, str(exc))
                 on_log("当前下载项失败，已保留失败记录，继续处理后续下载项")
                 continue
+        if measured and not stop_event.is_set():
+            self._review_durations(task_id, measured, stop_event, on_log)
         return self._service.finish_parent_if_handled(task_id)
+
+    def _review_durations(self, task_id, measured, stop_event, on_log):
+        groups = {}
+        for item in self._service.list_items(task_id):
+            if stop_event.is_set():
+                return
+            if item.status is not ItemStatus.COMPLETED or not item.output_path:
+                continue
+            # 重试前已完成的文件也必须实测，不能依靠网页估算值删除。
+            seconds = measured.get(item.id) or media_review.duration(item.output_path)
+            if media_review.duration_mismatch(item.player_duration, seconds):
+                on_log(f"下载项 {item.output_index} 网页播放器 {item.player_duration:.2f} 秒，"
+                       f"成品 {seconds:.2f} 秒，来源时长存在差异，已排除自动删除")
+                continue
+            if seconds and item.total_bytes > 0:
+                groups.setdefault(seconds, []).append(item)
+        for seconds, group in groups.items():
+            if len(group) < 2 or seconds not in measured.values():
+                continue
+            keeper = max(group, key=lambda i: i.total_bytes)
+            for item in group:
+                if stop_event.is_set():
+                    return
+                if item.total_bytes < keeper.total_bytes:
+                    try:
+                        self._service.delete_smaller_output(task_id, keeper, item)
+                    except OSError as exc:
+                        on_log(f"同长文件未清理：{exc}")
 
     def validate_and_repair(
         self, task_id: str, item_id: str, *, stop_event=None,
@@ -127,7 +190,8 @@ class DownloadCoordinator:
         if not output.is_file():
             raise FileNotFoundError(f"找不到已完成文件：{output}")
         try:
-            validate_media_file(output)
+            with merge_slot(stop_event, on_log):
+                validate_media_file(output)
             on_log("媒体文件校验通过，无需修复")
             return "valid"
         except RuntimeError as exc:
@@ -145,7 +209,8 @@ class DownloadCoordinator:
                 on_progress=lambda _progress: None,
                 on_log=on_log,
             ))
-            validate_media_file(repaired)
+            with merge_slot(stop_event, on_log):
+                validate_media_file(repaired)
             if stop_event.is_set():
                 raise RuntimeError("用户取消修复")
             os.replace(repaired, output)
@@ -186,6 +251,9 @@ class DownloadCoordinator:
         retryable = getattr(error, "retryable", None)
         if retryable is not None:
             return bool(retryable)
+        status = response_status(error)
+        if status is not None:
+            return status in {408, 429, 500, 502, 503, 504}
         if isinstance(error, (ConnectionError, TimeoutError)):
             return True
         message = str(error).casefold()

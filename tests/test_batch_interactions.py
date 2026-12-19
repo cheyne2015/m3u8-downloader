@@ -59,7 +59,7 @@ def test_master_checkbox_and_download_apply_to_all_selected_parents(batch_window
     assert all(item.status is ItemStatus.WAITING for task in tasks for item in service.list_items(task.id))
 
 
-def test_unknown_rule_skips_only_when_both_estimates_are_missing(tmp_path):
+def test_legacy_unknown_rule_no_longer_skips_downloads(tmp_path):
     service = TaskService(SQLiteTaskRepository(tmp_path / 'tasks.db'))
     task = service.create_tasks(CreateTaskRequest(
         addresses='https://example.test/watch', save_directory=str(tmp_path),
@@ -72,7 +72,7 @@ def test_unknown_rule_skips_only_when_both_estimates_are_missing(tmp_path):
     ])
     result = service.finish_extraction(task.id)
     items = service.list_items(task.id)
-    assert [item.status for item in items] == [ItemStatus.SKIPPED, ItemStatus.WAITING, ItemStatus.WAITING]
+    assert [item.status for item in items] == [ItemStatus.WAITING] * 3
     assert result.download_status is DownloadStatus.WAITING
     service.queue_items_for_download(task.id, [items[0].id], replace_selection=False)
     assert service.get_item(task.id, items[0].id).status is ItemStatus.WAITING

@@ -72,7 +72,7 @@ class AppSettings:
     window_height: int = 0
     item_table_header_state: str = ""
     check_updates_on_startup: bool = True
-    skip_unknown_estimates: bool = True
+    skip_unknown_estimates: bool = False
     last_update_check_at: str = ""
 
     def __post_init__(self) -> None:
@@ -228,6 +228,7 @@ class Candidate:
     segment_count: int = 0
     bandwidth: int = 0
     valid: bool = True
+    player_duration: float | None = None
 
 
 @dataclass(frozen=True)
@@ -243,6 +244,10 @@ class DownloadItem:
     segment_count: int = 0
     bandwidth: int = 0
     duration_backup: bool = False
+    player_duration: float | None = None
+    playlist_duration: float | None = None
+    file_duration: float | None = None
+    integrity_error: str = ""
     valid: bool = True
     output_path: str = ""
     downloaded_bytes: int = 0

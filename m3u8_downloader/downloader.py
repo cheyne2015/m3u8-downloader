@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import re
+import subprocess
+import tempfile
 import threading
 import time
 from collections import deque
@@ -17,6 +19,8 @@ import requests
 
 from m3u8_downloader.parser import M3U8Playlist, M3U8Segment, M3U8Key
 from m3u8_downloader.douyin import is_playback_url
+from .resource_control import network_budget, merge_slot
+from .recovery import response_status, response_summary, invalid_playlist_kind, retry_delay as request_delay
 from m3u8_downloader.utils import (
     ProgressBar,
     create_http_session,
@@ -155,6 +159,11 @@ class DownloadCancelled(RuntimeError):
     """下载被调用方主动停止。"""
 
 
+class IntegrityError(RuntimeError):
+    """已尝试重新合并，避免把秒数误认为网络错误码。"""
+    retryable = False
+
+
 class SegmentDownloadError(RuntimeError):
     """保留分片失败的可恢复性，供父任务按现有重试设置处理。"""
 
@@ -171,10 +180,11 @@ class PlaylistFetchError(RuntimeError):
         self.url = url
         self.status_code = status_code
         self.cause = cause
-        detail = str(cause) if cause is not None else (
-            f"HTTP {status_code}" if status_code is not None else "未知错误"
+        response = getattr(cause, "response", None)
+        detail = response_summary(response) if response is not None else (
+            f"HTTP {status_code}" if status_code else type(cause).__name__
         )
-        super().__init__(f"获取 m3u8 文件失败 ({url}): {detail}")
+        super().__init__(f"获取 m3u8 文件失败：{detail}")
 
 
 def _is_permanent_request_error(error: Exception) -> bool:
@@ -213,6 +223,7 @@ def _fetch_small_with_retry(
     max_retries: int,
     stop_event: Optional[threading.Event] = None,
     request_headers: Optional[dict] = None,
+    metadata=None,
 ) -> bytes:
     """下载播放列表或密钥等小资源，并对瞬时网络错误重试。"""
     attempts = max(0, int(max_retries)) + 1
@@ -227,6 +238,8 @@ def _fetch_small_with_retry(
                 kwargs["headers"] = request_headers
             response = session.get(url, **kwargs)
             response.raise_for_status()
+            if metadata is not None:
+                metadata["summary"] = response_summary(response)
             return response.content
         except requests.RequestException as exc:
             last_error = exc
@@ -244,7 +257,7 @@ def _fetch_small_with_retry(
             ):
                 break
             if attempt < attempts - 1:
-                _wait_before_retry(DEFAULT_RETRY_DELAY * (DEFAULT_BACKOFF_FACTOR ** attempt),
+                _wait_before_retry(request_delay(exc, DEFAULT_RETRY_DELAY * (DEFAULT_BACKOFF_FACTOR ** attempt)),
                                    stop_event)
         finally:
             if response is not None:
@@ -267,6 +280,7 @@ def _download_with_retry(
     stop_event: Optional[threading.Event] = None,
     speed_limiter=None,
     on_bytes=None,
+    byte_range=None,
 ) -> Tuple[bool, int]:
     """带重试机制的文件下载.
 
@@ -295,11 +309,17 @@ def _download_with_retry(
         try:
             offset = os.path.getsize(part_path) if os.path.exists(part_path) else 0
             headers = {"Range": f"bytes={offset}-"} if offset else {}
+            start, length = byte_range or (0, None)
+            if byte_range:
+                if offset >= length:
+                    offset = 0
+                headers = {"Range": f"bytes={start + offset}-{start + length - 1}",
+                           "Accept-Encoding": "identity"}
             response = session.get(url, timeout=timeout, stream=True, headers=headers)
             if stop_event is not None and stop_event.is_set():
                 raise DownloadCancelled("用户停止")
 
-            if response.status_code == 416 and offset:
+            if response.status_code == 416 and offset and not byte_range:
                 unsatisfied = re.fullmatch(
                     r"bytes \*/(\d+)", response.headers.get("Content-Range", "").strip(),
                     re.IGNORECASE,
@@ -323,7 +343,9 @@ def _download_with_retry(
             ) if response.status_code == 206 else None
             if response.status_code == 206:
                 valid_start = int(range_match.group(1)) if range_match else -1
-                if valid_start != offset:
+                if valid_start != start + offset or (
+                    byte_range and int(range_match[2]) != start + length - 1
+                ):
                     try:
                         os.remove(part_path)
                     except FileNotFoundError:
@@ -331,6 +353,8 @@ def _download_with_retry(
                     raise requests.ConnectionError(
                         f"续传范围不匹配：请求从 {offset} 开始，响应为 {content_range or '空'}"
                     )
+            slicing = byte_range and response.status_code == 200
+            skip = start if slicing else 0
             append = bool(offset and response.status_code == 206)
             mode = "ab" if append else "wb"
             response_bytes = 0
@@ -341,8 +365,14 @@ def _download_with_retry(
                     if chunk:
                         if speed_limiter is not None:
                             speed_limiter.consume(len(chunk), stop_event)
+                        if slicing:
+                            discard = min(skip, len(chunk))
+                            skip -= discard
+                            chunk = chunk[discard:discard + length - response_bytes]
                         f.write(chunk)
                         response_bytes += len(chunk)
+                        if slicing and response_bytes == length:
+                            break
                         if on_bytes is not None:
                             on_bytes(len(chunk), (offset if append else 0) + response_bytes)
 
@@ -353,14 +383,17 @@ def _download_with_retry(
             except (TypeError, ValueError):
                 expected_bytes = None
             if (
-                expected_bytes is not None
+                not slicing and expected_bytes is not None
                 and content_encoding in ("", "identity")
                 and response_bytes != expected_bytes
             ):
                 raise requests.ConnectionError(
                     f"响应体不完整：期望 {expected_bytes} 字节，实际 {response_bytes} 字节"
                 )
-            if range_match and range_match.group(3) != "*":
+            if byte_range:
+                if os.path.getsize(part_path) != length:
+                    raise requests.ConnectionError("分片字节范围不完整")
+            elif range_match and range_match.group(3) != "*":
                 total_size = int(range_match.group(3))
                 actual_size = os.path.getsize(part_path)
                 if actual_size != total_size:
@@ -382,7 +415,7 @@ def _download_with_retry(
                 raise
             if attempt < attempts - 1:
                 delay = retry_delay * (backoff_factor ** attempt)
-                _wait_before_retry(delay, stop_event)
+                _wait_before_retry(request_delay(e, delay), stop_event)
         except OSError:
             raise
         finally:
@@ -428,7 +461,7 @@ def _download_key(
             stop_event=stop_event,
         )
     except requests.RequestException as e:
-        raise RuntimeError(f"下载解密密钥失败 ({key.uri}): {e}")
+        raise RuntimeError(f"请求解密密钥失败：{type(e).__name__}") from e
     if len(key_data) != 16:
         raise RuntimeError(
             f"AES-128 密钥长度无效：需要 16 字节，实际 {len(key_data)} 字节"
@@ -460,11 +493,13 @@ def _download_segment_task(
     """
     # 断点续传：如果文件已存在且非空，跳过
     if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
-        return segment.sequence, True, os.path.getsize(output_path)
+        if not segment.byte_range or os.path.getsize(output_path) == segment.byte_range[1]:
+            return segment.sequence, True, os.path.getsize(output_path)
 
     success, size = _download_with_retry(
         session=session,
         url=segment.url,
+        **({"byte_range": segment.byte_range} if segment.byte_range else {}),
         output_path=output_path,
         max_retries=max_retries,
         timeout=timeout,
@@ -542,6 +577,8 @@ class M3U8Downloader:
         self._cache_job_key: Optional[str] = None
         self._cache_job_lock: Optional[_CacheJobLock] = None
         self._cache_lock_draining = False
+        self._record_resume_state = False
+        self._reused_links = []
         self._cleanup_complete = threading.Event()
         self._cleanup_complete.set()
         self._session = create_http_session(
@@ -653,9 +690,17 @@ class M3U8Downloader:
         job_key = self._cache_job_key
         if entry is None or job_key is None:
             return
-        self._cache_job_lock = None
-        self._cache_job_key = None
-        entry.lock.release()
+        try:
+            if self._record_resume_state:
+                from .recovery import record_cache_state
+                record_cache_state(self._tmp_dir)
+        except OSError:
+            pass
+        finally:
+            self._record_resume_state = False
+            self._cache_job_lock = None
+            self._cache_job_key = None
+            entry.lock.release()
         with _CACHE_JOB_LOCKS_GUARD:
             entry.users -= 1
             if entry.users == 0 and _CACHE_JOB_LOCKS.get(job_key) is entry:
@@ -669,6 +714,7 @@ class M3U8Downloader:
             segments.append({
                 "url": segment.url,
                 "sequence": segment.sequence,
+                **({"range": segment.byte_range} if segment.byte_range else {}),
                 "key_method": key.method if key else "NONE",
                 "key_uri": key.uri if key else None,
                 "key_iv": key.iv.hex() if key and key.iv is not None else None,
@@ -676,6 +722,38 @@ class M3U8Downloader:
                 "init_range": segment.init_section.byte_range if segment.init_section else None,
             })
         return {"version": 2, "segments": segments}
+
+    def _reuse_signed_segments(self, playlist):
+        from pathlib import Path
+        from .partial_download import load_partial_preview
+        from .recovery import same_media_layout, source_identity
+
+        if self._url == self._cache_source_url or source_identity(self._url) != source_identity(self._cache_source_url):
+            return
+        try:
+            previous = load_partial_preview(self._tmp_root, self._output, self._cache_source_url)
+        except (OSError, RuntimeError, ValueError):
+            return
+        if previous is None or Path(self._tmp_dir) == previous.cache_directory:
+            return
+        if not same_media_layout(previous.playlist, playlist):
+            self._log("刷新前后清单不一致，不混用历史分片")
+            return
+        count = 0
+        for index in previous.available_indices:
+            self._check_stopped()
+            source = previous.cache_directory / f"seg_{index:05d}.ts"
+            target = Path(self._tmp_dir) / source.name
+            try:
+                if source.is_symlink() or not source.is_file() or target.exists():
+                    continue
+                os.link(source, target)
+                self._reused_links.append((source, target))
+                count += 1
+            except OSError:
+                continue
+        if count:
+            self._log(f"刷新后已核对清单，复用 {count} 个完整分片")
 
     def _prepare_segment_cache(self, playlist: M3U8Playlist) -> None:
         """只复用与当前播放列表完全匹配的已完成片段。"""
@@ -722,6 +800,17 @@ class M3U8Downloader:
             os.replace(temp_manifest, manifest_path)
 
         from .partial_download import save_recovery_snapshot
+        from pathlib import Path
+        from .recovery import cache_state, unchanged_segment
+        state = cache_state(self._tmp_dir)
+        if state is not None:
+            for index in range(len(playlist.segments)):
+                path = Path(self._tmp_dir) / f"seg_{index:05d}.ts"
+                if path.exists() and not unchanged_segment(path, state):
+                    path.replace(path.with_suffix(".ts.invalid"))
+                    self._log(f"分片 {index + 1} 缓存已变化，将单独补下")
+        self._reuse_signed_segments(playlist)
+        self._record_resume_state = True
         try:
             save_recovery_snapshot(self._tmp_dir, playlist, self._cache_source_url)
         except Exception as exc:
@@ -810,7 +899,8 @@ class M3U8Downloader:
                 raise RuntimeError('同名不完整文件过多，请先整理保存目录')
             temporary = original.with_name(f'.partial-{uuid.uuid4().hex}.mp4')
             self._log(f'正在合并已有分片：{preview.available_segments}/{preview.total_segments}；原缓存保留')
-            merge_partial_media(paths, temporary, self._stop_event)
+            with merge_slot(self._stop_event, self._log):
+                merge_partial_media(paths, temporary, self._stop_event)
             self._check_stopped()
             os.replace(temporary, target)
             succeeded = True
@@ -837,11 +927,18 @@ class M3U8Downloader:
             RuntimeError: 如果获取失败.
         """
         try:
+            metadata = {}
             content = _fetch_small_with_retry(
-                self._session, url, timeout=self._timeout,
+                self._session, url, metadata=metadata, timeout=self._timeout,
                 max_retries=self._max_retries, stop_event=self._stop_event,
             )
-            return content.decode("utf-8-sig", errors="replace")
+            text = content.decode("utf-8-sig", errors="replace")
+            if text.lstrip().partition("\n")[0].strip() != "#EXTM3U":
+                detail = (f"无效播放列表：{metadata['summary']}，{len(content)} 字节，"
+                          f"{invalid_playlist_kind(text)}，缺少 #EXTM3U 文件头")
+                self._log(detail)
+                raise RuntimeError(detail)
+            return text
         except requests.RequestException as e:
             response = getattr(e, "response", None)
             status_code = getattr(response, "status_code", None)
@@ -895,7 +992,7 @@ class M3U8Downloader:
                     # 复用已下载的密钥
                     segment.key.key = seen_keys[key_uri]
                 else:
-                    self._log(f"下载解密密钥: {key_uri}")
+                    self._log("正在请求播放列表指定的解密密钥")
                     _download_key(
                         self._session, segment.key, self._timeout,
                         self._max_retries, self._stop_event,
@@ -966,12 +1063,24 @@ class M3U8Downloader:
         self, segment: M3U8Segment, seg_path: str,
     ) -> Tuple[int, bool, int]:
         meter = self._transfer_meter
-        return _download_segment_task(
-            self._get_worker_session(), segment, seg_path,
-            self._max_retries, self._timeout, self._stop_event,
-            self._speed_limiter,
-            on_bytes=(lambda count, size: meter.record(seg_path, count, size)) if meter else None,
-        )
+        host = urlsplit(segment.url).hostname or ""
+        with network_budget.slot(host, self._workers, self._stop_event):
+            try:
+                result = _download_segment_task(
+                    self._get_worker_session(), segment, seg_path,
+                    self._max_retries, self._timeout, self._stop_event,
+                    self._speed_limiter,
+                    on_bytes=(lambda count, size: meter.record(seg_path, count, size)) if meter else None,
+                )
+            except Exception as exc:
+                status = response_status(exc)
+                if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+                    status = 408
+                network_budget.feedback(host, self._workers, status)
+                raise
+            if result[1]:
+                network_budget.feedback(host, self._workers, 200)
+            return result
 
     def _download_segments(self, playlist: M3U8Playlist) -> List[str]:
         """并发下载所有 TS 片段.
@@ -1015,6 +1124,7 @@ class M3U8Downloader:
 
         executor = ThreadPoolExecutor(max_workers=self._workers)
         futures = {}
+        received = {}
         try:
             for segment, seg_path in tasks:
                 future = executor.submit(self._download_one_segment, segment, seg_path)
@@ -1033,6 +1143,7 @@ class M3U8Downloader:
                     try:
                         _seq, success, size = future.result()
                         if success:
+                            received[seg_path] = (_seq, size)
                             success_count += 1
                             total_bytes += size
                             meter.complete(seg_path, size)
@@ -1045,14 +1156,19 @@ class M3U8Downloader:
                     except Exception as e:
                         fail_count += 1
                         last_failure = e
-                        self._log(f"片段 {seg_path} 下载异常: {e}")
+                        status = response_status(e)
+                        diagnostic = f"HTTP {status}" if status else type(e).__name__
+                        if isinstance(e, requests.exceptions.SSLError):
+                            diagnostic = ("证书已过期 (certificate has expired)"
+                                          if "expired" in str(e).lower() else "TLS 证书或连接异常")
+                        self._log(f"分片序号 {_segment.sequence} 下载异常：{diagnostic}")
                         if isinstance(e, OSError) and getattr(e, "errno", None) == errno.ENOSPC:
                             raise
                         if _is_permanent_request_error(e):
                             for pending in pending_futures:
                                 pending.cancel()
                             raise SegmentDownloadError(1, retryable=False,
-                                message=f"媒体片段无法访问：{e}") from e
+                                message=f"媒体片段无法访问：{diagnostic}") from e
                         retryable_failure |= isinstance(e, requests.RequestException)
 
                     progress.update(1)
@@ -1068,6 +1184,7 @@ class M3U8Downloader:
                     )
                     if self._progress_callback is not None:
                         self._progress_callback({
+                            "playlist_duration": playlist.total_duration or None,
                             "percent": completed / total * 100 if total else 100,
                             "completed": completed,
                             "total": total,
@@ -1116,9 +1233,31 @@ class M3U8Downloader:
         if fail_count > 0:
             raise SegmentDownloadError(fail_count, retryable=retryable_failure) from last_failure
 
-        # 按顺序返回路径列表
-        segment_paths = [seg_path for _, seg_path in tasks]
-        return segment_paths
+        # 清单顺序与线程完成顺序无关。复核回执，不重复读取正常分片内容。
+        paths = []
+        try:
+            for index, (segment, path) in enumerate(tasks, 1):
+                self._check_stopped()
+                seq, size = received[path]
+                if seq != segment.sequence or not self._matches_receipt(path, size):
+                    self._log(f"分片 {index} 合并前核对失败，仅补下该分片")
+                    if os.path.lexists(path):
+                        os.replace(path, path + ".invalid")
+                    seq, success, size = self._download_one_segment(segment, path)
+                    if not success or seq != segment.sequence or not self._matches_receipt(path, size):
+                        raise SegmentDownloadError(1, retryable=True,
+                            message=f"完整性异常：分片 {index} 补下后仍不匹配")
+                paths.append(path)
+        finally:
+            self._close_worker_sessions()
+        return paths
+
+    @staticmethod
+    def _matches_receipt(path, size):
+        try:
+            return size > 0 and not os.path.islink(path) and os.path.getsize(path) == size
+        except OSError:
+            return False
 
     def _cleanup_tmp(self) -> None:
         """清理临时目录."""
@@ -1153,13 +1292,123 @@ class M3U8Downloader:
                 raise RuntimeError("MP4 下载失败")
         self._check_stopped()
         try:
-            validate_media_file(staged)
+            with merge_slot(self._stop_event, self._log):
+                validate_media_file(staged)
         except Exception:
             os.remove(staged)
             raise
         self._check_stopped()
         os.replace(staged, output)
         return output
+
+    def _repair_short_segments(self, playlist, paths, folder):
+        """只在成品明显偏短时，检查单位时长体积最小的部分分片。"""
+        from m3u8_downloader.tasking.media_review import segment_duration, duration_mismatch
+        from m3u8_downloader.merger import decrypt_segments
+
+        candidates = sorted(
+            (os.path.getsize(path) / seg.duration, index)
+            for index, (seg, path) in enumerate(zip(playlist.segments, paths))
+            if seg.duration > 0
+        )
+        fixed = list(paths)
+        for _, index in candidates[:12]:
+            self._check_stopped()
+            segment = playlist.segments[index]
+            actual = segment_duration(paths[index])
+            if not actual or actual >= segment.duration or not duration_mismatch(segment.duration, actual):
+                continue
+            self._log(f"分片 {index + 1} 只有 {actual:.2f} 秒，预期 {segment.duration:.2f} 秒，单独补下")
+            fresh = os.path.join(folder, f"retry-{index}.ts")
+            try:
+                _, ok, _ = _download_segment_task(
+                    self._session, segment, fresh, self._max_retries, self._timeout,
+                    self._stop_event, self._speed_limiter,
+                )
+                if not ok:
+                    continue
+                decoded = decrypt_segments([segment], [fresh])[0]
+                measured = segment_duration(decoded)
+                if measured and not duration_mismatch(segment.duration, measured):
+                    fixed[index] = decoded
+            except DownloadCancelled:
+                raise
+            except (OSError, RuntimeError, ValueError) as exc:
+                self._log(f"分片 {index + 1} 补下失败：{type(exc).__name__}")
+        return fixed
+
+    def _try_timeline_merge(self, paths, destination, expected):
+        from m3u8_downloader.merger import merge_with_ffmpeg_concat, validate_media_file
+        from m3u8_downloader.tasking.media_review import duration, duration_mismatch, timeline_gap
+
+        self._check_stopped()
+        try:
+            merge_with_ffmpeg_concat([os.path.abspath(p) for p in paths], destination)
+            self._check_stopped()
+            validate_media_file(destination)
+            seconds = duration(destination)
+            if seconds and not duration_mismatch(expected, seconds) and not timeline_gap(destination):
+                self._log(f"重新合并通过校验：{seconds:.2f} 秒")
+                return seconds
+        except DownloadCancelled:
+            raise
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            self._log(f"重新合并失败：{exc}")
+        return None
+
+    def _merge_verified(self, playlist, paths, has_init):
+        from m3u8_downloader.merger import merge_segments_to_mp4
+        from m3u8_downloader.tasking.media_review import duration, duration_mismatch, timeline_gap
+
+        if not self._output.endswith(".mp4"):
+            return merge_segments_to_mp4(paths, self._output, self._use_ffmpeg)
+        parent = os.path.dirname(os.path.abspath(self._output))
+        os.makedirs(parent, exist_ok=True)
+        expected = playlist.total_duration
+        # 在目标卷暂存，防止覆盖旧成品，也避免多个任务共用合并文件。
+        with tempfile.TemporaryDirectory(dir=parent, prefix=".m3u8-merge-") as folder:
+            staged = os.path.join(folder, "result.mp4")
+            merge_segments_to_mp4(segment_paths=paths, output_path=staged,
+                                  use_ffmpeg=self._use_ffmpeg)
+            self._check_stopped()
+            actual = duration(staged)
+            if expected and actual:
+                self._log(f"时长校验：播放列表 {expected:.2f} 秒，成品 {actual:.2f} 秒")
+            gap = timeline_gap(staged)
+            if gap:
+                self._log(f"时间线发现约 {gap:.2f} 秒的异常间隔")
+            needed_repair = gap or duration_mismatch(expected, actual)
+            if needed_repair:
+                # 单独读取每段的时间线，尝试修复时间戳重置导致的异常。
+                if not has_init and len(paths) > 1:
+                    self._log("时长异常，正在按分片时间线重新合并")
+                    alternative = os.path.join(folder, "repaired.mp4")
+                    repaired = self._try_timeline_merge(paths, alternative, expected)
+                    if repaired:
+                        actual, staged, gap = repaired, alternative, None
+                if not has_init and duration_mismatch(expected, actual) and actual < expected:
+                    fixed = self._repair_short_segments(playlist, paths, folder)
+                    if fixed != paths:
+                        patched = os.path.join(folder, "patched.mp4")
+                        repaired = self._try_timeline_merge(fixed, patched, expected)
+                        if repaired:
+                            actual, staged, gap = repaired, patched, None
+                if gap or duration_mismatch(expected, actual):
+                    import shutil
+                    retained = os.path.join(self._tmp_dir, "incomplete.mp4")
+                    os.makedirs(self._tmp_dir, exist_ok=True)
+                    shutil.move(staged, retained)
+                    reason = (f"音视频时间线存在 {gap:.2f} 秒异常间隔" if gap else
+                              f"播放列表 {expected:.2f} 秒，成品 {actual:.2f} 秒，"
+                              f"相差 {abs(expected - actual):.2f} 秒")
+                    error = f"完整性异常：{reason}，已保留分片和异常文件 {retained}"
+                    self._log(error)
+                    raise IntegrityError(error)
+            self._check_stopped()
+            os.replace(staged, self._output)
+            if needed_repair:
+                self._log("完整性修复成功：重新合并并通过校验")
+        return self._output
 
     def download(self) -> str:
         """执行完整的下载流程.
@@ -1176,7 +1425,7 @@ class M3U8Downloader:
             path = urlsplit(self._url).path.lower()
             if path.endswith(".mp4") or (not path.endswith(".m3u8") and is_playback_url(self._url)):
                 return self._download_mp4()
-            self._log(f"正在解析 m3u8: {self._url}")
+            self._log("正在解析 m3u8 播放列表")
             playlist = self._resolve_playlist()
             self._log(f"解析完成: {len(playlist.segments)} 个片段, "
                       f"总时长 {format_duration(playlist.total_duration)}"
@@ -1187,28 +1436,55 @@ class M3U8Downloader:
                 self._download_keys(playlist)
 
             segment_paths = self._download_segments(playlist)
+            if not segment_paths or len(segment_paths) != len(playlist.segments):
+                raise SegmentDownloadError(1, retryable=True, message="完整性异常：分片数量与清单不符")
+            for index, path in enumerate(segment_paths, 1):
+                self._check_stopped()
+                if not os.path.isfile(path) or not os.path.getsize(path):
+                    raise SegmentDownloadError(1, retryable=True,
+                                               message=f"完整性异常：分片 {index} 缺失或为空")
             init_paths = self._download_initialization_sections(playlist)
 
-            self._check_stopped()
-            if playlist.has_encryption:
-                from m3u8_downloader.merger import decrypt_segments
-                self._log("正在解密 TS 片段...")
-                segment_paths = decrypt_segments(playlist.segments, segment_paths)
-
-            if init_paths:
-                segment_paths = self._insert_initialization_sections(
-                    playlist, segment_paths, init_paths,
-                )
-
-            self._check_stopped()
-            from m3u8_downloader.merger import merge_segments_to_mp4
-            self._log("正在合并 TS 片段...")
-            output_path = merge_segments_to_mp4(
-                segment_paths=segment_paths,
-                output_path=self._output,
-                use_ffmpeg=self._use_ffmpeg,
-            )
-
+            for attempt in range(2):
+                self._check_stopped()
+                try:
+                    ready = segment_paths
+                    if playlist.has_encryption:
+                        from m3u8_downloader.merger import decrypt_segments
+                        self._log("正在解密 TS 片段...")
+                        ready = decrypt_segments(playlist.segments, segment_paths)
+                    if init_paths:
+                        ready = self._insert_initialization_sections(playlist, ready, init_paths)
+                    self._check_stopped()
+                    self._log("正在合并并校验视频...")
+                    with merge_slot(self._stop_event, self._log):
+                        output_path = self._merge_verified(playlist, ready, bool(init_paths))
+                    break
+                except (DownloadCancelled, IntegrityError):
+                    raise
+                except RuntimeError as exc:
+                    if attempt or not playlist.has_encryption or not any(
+                        text in str(exc) for text in ("解密失败", "转码失败", "媒体文件校验失败")
+                    ):
+                        raise
+                    self._check_stopped()
+                    self._log("加密媒体处理失败，重新请求清单指定的密钥并复用原分片，仅重试一次")
+                    for segment in playlist.segments:
+                        if segment.key and segment.key.uri:
+                            segment.key.key = None
+                    self._download_keys(playlist)
+                    from .partial_download import save_recovery_snapshot
+                    try:
+                        save_recovery_snapshot(self._tmp_dir, playlist, self._cache_source_url)
+                    except OSError:
+                        self._log("未能更新离线恢复记录")
+            # 仅在新成品提交后释放旧缓存中的同一文件，失败仍可按旧记录恢复。
+            for source, target in self._reused_links:
+                try:
+                    if not source.is_symlink() and source.samefile(target):
+                        source.unlink()
+                except OSError:
+                    pass
             self._cleanup_tmp()
 
             elapsed = time.time() - start_time

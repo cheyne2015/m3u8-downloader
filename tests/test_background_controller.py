@@ -262,3 +262,61 @@ def test_controller_counts_stopping_downloads_as_occupied_slots(qtbot, tmp_path)
 
     download.release.set()
     controller.stop()
+
+
+def test_mixed_backlog_drains_once_at_three_plus_three(qtbot, tmp_path):
+    """真实线程池、调度器和数据库，网络工作用可控制的任务代替。"""
+    from collections import Counter
+    from contextlib import contextmanager
+    import time
+
+    service = TaskService(SQLiteTaskRepository(tmp_path / "stress.db"))
+    urls = [f"https://site.test/watch/{i}" for i in range(12)]
+    urls += [f"https://cdn.test/{i}.m3u8" for i in range(12)]
+    tasks = service.create_tasks(CreateTaskRequest(addresses="\n".join(urls), save_directory=str(tmp_path)))
+    active, peak, calls = Counter(), Counter(), Counter()
+    lock = threading.Lock()
+    gate = threading.Event()
+    done = set()
+
+    @contextmanager
+    def workload(kind, task_id):
+        with lock:
+            active[kind] += 1
+            peak[kind] = max(peak[kind], active[kind])
+            calls[task_id] += 1
+        try:
+            gate.wait(10)
+            time.sleep(0.04)
+            yield
+        finally:
+            with lock:
+                active[kind] -= 1
+                done.add(task_id)
+
+    class Jobs:
+        def run_extraction(self, task_id, stop_event):
+            with workload("extract", task_id):
+                service.start_extraction(task_id)
+                service.fail_extraction(task_id, "模拟无候选")
+
+        def run_parent(self, task_id, stop_event, on_log):
+            with workload("download", task_id):
+                item = service.list_items(task_id)[0]
+                service.start_item(task_id, item.id)
+                service.fail_item(task_id, item.id, "模拟失败")
+
+    controller = TaskBackgroundController(service, extraction_coordinator=Jobs(),
+                                          download_coordinator=Jobs(), poll_interval_ms=30)
+    controller.start()
+    try:
+        qtbot.waitUntil(lambda: sum(active.values()) >= 6, timeout=5000)
+        qtbot.wait(120)
+        assert active == {"extract": 3, "download": 3}
+        gate.set()
+        qtbot.waitUntil(lambda: len(done) == len(tasks), timeout=30000)
+        assert peak == {"extract": 3, "download": 3}
+        assert calls == Counter(task.id for task in tasks)
+    finally:
+        gate.set()
+        controller.stop()

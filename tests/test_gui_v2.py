@@ -146,6 +146,7 @@ def test_successful_update_check_records_time_and_reports_current_version(
         lambda _parent, title, message: messages.append((title, message)),
     )
 
+    monkeypatch.setattr("m3u8_downloader.gui_v2.installed_deep_version", lambda _: None)
     window._update_check_finished(ReleaseInfo(
         version="2.0.2",
         url="https://github.com/cheyne2015/m3u8-downloader/releases/tag/v2.0.2",
@@ -153,7 +154,7 @@ def test_successful_update_check_records_time_and_reports_current_version(
 
     assert service.load_app_settings().last_update_check_at
     assert window.update_status_label.text().endswith("（已是最新）")
-    assert messages == [("检查更新", "当前已经是最新版本。")]
+    assert messages == [("检查更新", "主程序已经是最新版本。深度组件未安装。")]
 
 
 def test_navigation_count_color_follows_button_state_in_both_themes(qtbot, tmp_path):
@@ -448,8 +449,9 @@ def test_multi_selected_completed_tasks_offer_batch_redownload_and_validation(
     assert "彻底删除文件" in labels
 
 
+@pytest.mark.parametrize("action", ["重新下载", "重新提取"])
 def test_completed_web_task_offers_fast_redownload_and_fresh_reextract(
-    qtbot, tmp_path, monkeypatch,
+    qtbot, tmp_path, monkeypatch, action,
 ):
     service = TaskService(SQLiteTaskRepository(tmp_path / "tasks.db"))
     task = service.create_tasks(CreateTaskRequest(
@@ -469,13 +471,13 @@ def test_completed_web_task_offers_fast_redownload_and_fresh_reextract(
     window.show()
     window._force_exit = True
     window._switch_view(1)
-    labels = []
+    labels = {}
 
     class MenuStub:
         def __init__(self, *_args): pass
         def addSeparator(self): pass
-        def addAction(self, label, callback=None): labels.append(label)
-        def addMenu(self, label): labels.append(label); return self
+        def addAction(self, label, callback=None): labels[label] = callback
+        def addMenu(self, label): return self
         def exec(self, *_args): pass
 
     monkeypatch.setattr("m3u8_downloader.gui_v2.QMenu", MenuStub)
@@ -486,6 +488,12 @@ def test_completed_web_task_offers_fast_redownload_and_fresh_reextract(
 
     assert "重新下载" in labels
     assert "重新提取" in labels
+    labels[action]()
+    assert window.completed_list.count() == 0
+    assert window.task_list.count() == 1
+    assert window.completed_button.countText() == "0"
+    assert window.downloading_button.countText() == "1"
+    assert output.read_bytes() == b"done"
 
 
 def test_main_window_restores_the_last_user_size(qtbot, tmp_path):
@@ -2178,3 +2186,27 @@ def test_live_refresh_preserves_unsubmitted_candidate_checks(qtbot, tmp_path):
     window._force_exit = True
     assert window.item_table.item(1, 0).checkState() is Qt.CheckState.Checked
     assert not (window.item_table.item(3, 0).flags() & Qt.ItemFlag.ItemIsUserCheckable)
+
+
+def test_refresh_only_reads_new_log_rows(qtbot, tmp_path, monkeypatch):
+    service = TaskService(SQLiteTaskRepository(tmp_path / "tasks.db"))
+    window = MainWindow(service)
+    qtbot.addWidget(window)
+    window._force_exit = True
+    service.add_log("task", "信息", "任务", "第一条")
+    window._refresh_logs()
+    reads = []
+    original = service.list_logs
+
+    def traced(**params):
+        records = original(**params)
+        reads.append(len(records))
+        return records
+
+    monkeypatch.setattr(service, "list_logs", traced)
+    window._refresh_logs()
+    service.add_log("task", "信息", "任务", "第二条")
+    window._refresh_logs()
+    assert reads == [0, 1]
+    assert window.log_view.toPlainText().count("第一条") == 1
+    assert window.log_view.toPlainText().endswith("第二条")

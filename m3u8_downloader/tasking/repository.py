@@ -106,6 +106,9 @@ class SQLiteTaskRepository:
             self._ensure_item_column(
                 connection, "duration_backup", "INTEGER NOT NULL DEFAULT 0"
             )
+            self._ensure_item_column(connection, "integrity_error", "TEXT NOT NULL DEFAULT ''")
+            for column in ("player_duration", "playlist_duration", "file_duration"):
+                self._ensure_item_column(connection, column, "REAL")
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS task_content_identities (
                     task_id TEXT PRIMARY KEY,
@@ -334,14 +337,6 @@ class SQLiteTaskRepository:
             task.selection_mode.value,
             json.dumps(asdict(task.settings), ensure_ascii=False, separators=(",", ":")),
         ) for task in tasks]
-        item_rows = [(
-            item.id, item.task_id, item.source_url, item.label,
-            item.output_index, item.status.value, item.estimated_bytes,
-            item.duration_seconds, int(item.valid), item.output_path,
-            item.downloaded_bytes, item.total_bytes, item.progress_percent,
-            item.speed_bps, item.eta_seconds, item.segment_count, item.bandwidth,
-            int(item.duration_backup),
-        ) for item in items]
         with self._connect() as connection:
             if task_rows:
                 connection.executemany("""
@@ -353,17 +348,28 @@ class SQLiteTaskRepository:
                         selection_mode, settings_json
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, task_rows)
-            if item_rows:
-                connection.executemany("""
-                    INSERT INTO download_items (
-                        id, task_id, source_url, label, output_index, status,
-                        estimated_bytes, duration_seconds, valid, output_path,
-                        downloaded_bytes, total_bytes, progress_percent, speed_bps,
-                        eta_seconds, segment_count, bandwidth, duration_backup
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, item_rows)
+            self._insert_bundle_items(connection, items)
 
-    def save_many(self, tasks: Iterable[Task]) -> None:
+    @staticmethod
+    def _insert_bundle_items(connection, items):
+        item_rows = [(
+            item.id, item.task_id, item.source_url, item.label,
+            item.output_index, item.status.value, item.estimated_bytes,
+            item.duration_seconds, int(item.valid), item.output_path,
+            item.downloaded_bytes, item.total_bytes, item.progress_percent,
+            item.speed_bps, item.eta_seconds, item.segment_count, item.bandwidth,
+            int(item.duration_backup), item.player_duration, item.playlist_duration, item.file_duration, item.integrity_error,
+        ) for item in items]
+        if item_rows:
+            connection.executemany("""
+                INSERT INTO download_items (
+                    id, task_id, source_url, label, output_index, status,
+                    estimated_bytes, duration_seconds, valid, output_path,
+                    downloaded_bytes, total_bytes, progress_percent, speed_bps,
+                    eta_seconds, segment_count, bandwidth, duration_backup, player_duration, playlist_duration, file_duration, integrity_error
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, item_rows)
+    def save_many(self, tasks: Iterable[Task], *, restart_items=None) -> None:
         """原子保存已有任务的可变快照。"""
         rows = [(
             task.source_url,
@@ -397,6 +403,14 @@ class SQLiteTaskRepository:
                     selection_mode = ?, settings_json = ?
                 WHERE id = ?
             """, rows)
+
+            if restart_items is not None:
+                if len(rows) != 1:
+                    raise ValueError("重新排队仅支持单个任务")
+                key = (rows[0][-1],)
+                connection.execute("DELETE FROM task_content_identities WHERE task_id = ?", key)
+                connection.execute("DELETE FROM download_items WHERE task_id = ?", key)
+                self._insert_bundle_items(connection, restart_items)
 
     def list_tasks(self) -> List[Task]:
         with self._connect() as connection:
@@ -435,7 +449,7 @@ class SQLiteTaskRepository:
             int(item.valid),
             item.output_path, item.downloaded_bytes, item.total_bytes,
             item.progress_percent, item.speed_bps, item.eta_seconds,
-            item.segment_count, item.bandwidth, int(item.duration_backup),
+            item.segment_count, item.bandwidth, int(item.duration_backup), item.player_duration, item.playlist_duration, item.file_duration, item.integrity_error,
         ) for item in items]
         if not rows:
             return
@@ -445,8 +459,8 @@ class SQLiteTaskRepository:
                     id, task_id, source_url, label, output_index, status,
                     estimated_bytes, duration_seconds, valid, output_path,
                     downloaded_bytes, total_bytes, progress_percent, speed_bps,
-                    eta_seconds, segment_count, bandwidth, duration_backup
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    eta_seconds, segment_count, bandwidth, duration_backup, player_duration, playlist_duration, file_duration, integrity_error
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, rows)
 
     def list_items(self, task_id: str) -> List[DownloadItem]:
@@ -480,6 +494,8 @@ class SQLiteTaskRepository:
             segment_count=int(row["segment_count"]),
             bandwidth=int(row["bandwidth"]),
             duration_backup=bool(row["duration_backup"]),
+            player_duration=row["player_duration"], playlist_duration=row["playlist_duration"],
+            file_duration=row["file_duration"], integrity_error=row["integrity_error"],
             valid=bool(row["valid"]),
             output_path=row["output_path"],
             downloaded_bytes=int(row["downloaded_bytes"]),
@@ -507,7 +523,7 @@ class SQLiteTaskRepository:
             item.estimated_bytes, item.duration_seconds, int(item.valid),
             item.output_path, item.downloaded_bytes, item.total_bytes,
             item.progress_percent, item.speed_bps, item.eta_seconds,
-            item.segment_count, item.bandwidth, int(item.duration_backup), item.id,
+            item.segment_count, item.bandwidth, int(item.duration_backup), item.player_duration, item.playlist_duration, item.file_duration, item.integrity_error, item.id,
         ) for item in items]
         if not rows:
             return
@@ -518,7 +534,7 @@ class SQLiteTaskRepository:
                     duration_seconds = ?, valid = ?, output_path = ?,
                     downloaded_bytes = ?, total_bytes = ?, progress_percent = ?,
                     speed_bps = ?, eta_seconds = ?, segment_count = ?, bandwidth = ?,
-                    duration_backup = ?
+                    duration_backup = ?, player_duration = ?, playlist_duration = ?, file_duration = ?, integrity_error = ?
                     WHERE id = ?
             """, rows)
 
@@ -568,11 +584,11 @@ class SQLiteTaskRepository:
         with self._connect() as connection:
             connection.execute("""
                 UPDATE download_items SET downloaded_bytes = ?, total_bytes = ?,
-                    progress_percent = ?, speed_bps = ?, eta_seconds = ?
+                    progress_percent = ?, speed_bps = ?, eta_seconds = ?, playlist_duration = ?
                 WHERE id = ?
             """, (
                 item.downloaded_bytes, item.total_bytes, item.progress_percent,
-                item.speed_bps, item.eta_seconds, item.id,
+                item.speed_bps, item.eta_seconds, item.playlist_duration, item.id,
             ))
 
     def append_log(
@@ -593,7 +609,7 @@ class SQLiteTaskRepository:
 
     def list_logs(
         self, *, task_id: str | None = None, level: str | None = None,
-        after_id: int | None = None,
+        after_id: int | None = None, latest: int | None = None,
     ) -> List[LogEntry]:
         clauses = []
         values = []
@@ -607,10 +623,14 @@ class SQLiteTaskRepository:
             clauses.append("id > ?")
             values.append(after_id)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        order = " ORDER BY id"
+        if latest is not None:
+            order += " DESC LIMIT ?"
+            values.append(max(0, latest))
         with self._connect() as connection:
-            rows = connection.execute(
-                "SELECT * FROM task_logs" + where + " ORDER BY id", values
-            ).fetchall()
+            rows = connection.execute("SELECT * FROM task_logs" + where + order, values).fetchall()
+        if latest is not None:
+            rows.reverse()
         return [LogEntry(
             id=int(row["id"]), task_id=row["task_id"], level=row["level"],
             category=row["category"], message=row["message"],

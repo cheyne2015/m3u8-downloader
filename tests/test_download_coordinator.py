@@ -367,3 +367,140 @@ def test_unreachable_same_duration_candidate_is_not_used_as_a_backup(tmp_path):
     assert downloader.calls == ["https://cdn.example/primary.m3u8"]
     assert result.download_status is DownloadStatus.PARTIAL_FAILURE
     assert service.list_items(task.id)[1].valid is False
+
+
+@pytest.mark.parametrize("action", ["redownload_task", "reextract_task"])
+def test_unknown_download_and_restart_completed_in_place(tmp_path, action):
+    service = TaskService(SQLiteTaskRepository(tmp_path / "tasks.db"))
+    task = service.create_tasks(CreateTaskRequest(
+        addresses="https://example.test/watch", save_directory=str(tmp_path),
+        settings=TaskSettings(skip_unknown_estimates=True),
+    ))[0]
+    service.add_candidates(task.id, [Candidate("https://cdn.test/video.m3u8")])
+    assert service.finish_extraction(task.id).download_status is DownloadStatus.WAITING
+    DownloadCoordinator(service, downloader=RecordingDownloader()).run_parent(task.id)
+    assert service.get_task(task.id).download_status is DownloadStatus.COMPLETED
+    output = Path(service.list_items(task.id)[0].output_path)
+    restarted = getattr(service, action)(task.id)
+    assert restarted.id == task.id
+    assert restarted.completed_at is None
+    assert restarted.download_status is not DownloadStatus.COMPLETED
+    assert output.stat().st_size > 0
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_empty_output_cannot_complete(tmp_path, missing):
+    now = [datetime(2026, 12, 17)]
+    service = TaskService(SQLiteTaskRepository(tmp_path / "tasks.db"), clock=lambda: now[0])
+    task = service.create_tasks(CreateTaskRequest(
+        addresses="https://example.test/page", save_directory=str(tmp_path),
+        settings=TaskSettings(task_retries=2, skip_unknown_estimates=True),
+    ))[0]
+    service.add_candidates(task.id, [Candidate("https://cdn.test/unknown.m3u8")])
+    service.finish_extraction(task.id)
+
+    class Empty:
+        def download(self, task, item, output_path, **kwargs):
+            if not missing:
+                output_path.touch()
+            return output_path
+
+    coordinator = DownloadCoordinator(service, downloader=Empty())
+    for attempt in (1, 2):
+        result = coordinator.run_parent(task.id)
+        assert result.download_status is DownloadStatus.RETRY_WAIT
+        assert result.retry_count == attempt
+        now[0] += timedelta(hours=1)
+        service.promote_due_retries()
+    result = coordinator.run_parent(task.id)
+    assert result.download_status is DownloadStatus.PARTIAL_FAILURE
+    assert result.completed_at is None
+    assert service.list_items(task.id)[0].status is ItemStatus.FAILED
+
+
+def test_unknown_candidates_count_towards_threshold(tmp_path):
+    service = TaskService(SQLiteTaskRepository(tmp_path / "tasks.db"))
+    task = service.create_tasks(CreateTaskRequest(
+        addresses="https://example.test/page", save_directory=str(tmp_path),
+        settings=TaskSettings(auto_download_threshold=1, skip_unknown_estimates=True),
+    ))[0]
+    service.add_candidates(task.id, [Candidate(f"https://cdn.test/{i}.m3u8") for i in range(2)])
+    result = service.finish_extraction(task.id)
+    assert result.download_status is DownloadStatus.PENDING_SELECTION
+    assert all(i.status is ItemStatus.UNSELECTED for i in service.list_items(task.id))
+
+
+@pytest.mark.parametrize("interrupt", [True, False])
+@pytest.mark.parametrize("tie", [True, False, "web_mismatch"])
+def test_equal_duration_removes_smaller_output(tmp_path, interrupt, tie, monkeypatch):
+    deleted = []
+    unlink = Path.unlink
+
+    def record_unlink(path, *args, **kwargs):
+        if path.suffix == ".mp4" and path.is_relative_to(tmp_path):
+            deleted.append(path)
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", record_unlink)
+    import subprocess
+    from m3u8_downloader.ffmpeg_v2 import resolve_ffmpeg_executable
+
+    now = [datetime(2026, 12, 17)]
+    service = TaskService(SQLiteTaskRepository(tmp_path / "tasks.db"), clock=lambda: now[0])
+    task = service.create_tasks(CreateTaskRequest(
+        addresses="https://example.test/watch", save_directory=str(tmp_path),
+    ))[0]
+    service.add_candidates(task.id, [Candidate(f"https://cdn.test/{i}.m3u8", player_duration=30 if i == 0 and tie == "web_mismatch" else None) for i in range(3)])
+    service.finish_extraction(task.id)
+
+    class Media:
+        def download(self, task, item, output_path, **kwargs):
+            if interrupt and item.output_index == 2 and task.retry_count == 0:
+                raise ConnectionError("连接失败")
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            length = 2 if item.output_index == 3 else 1
+            subprocess.run([resolve_ffmpeg_executable(), "-v", "error", "-f", "lavfi",
+                            "-i", f"color=blue:s=64x64:d={length}", "-c:v", "mpeg4",
+                            "-metadata", "title=" + "a" * (100 * (1 if tie is True else item.output_index)), str(output_path)], check=True)
+            return output_path
+
+    coordinator = DownloadCoordinator(service, downloader=Media())
+    result = coordinator.run_parent(task.id)
+    if interrupt:
+        assert result.download_status is DownloadStatus.RETRY_WAIT
+        now[0] += timedelta(hours=1)
+        service.promote_due_retries()
+        result = coordinator.run_parent(task.id)
+    assert result.download_status is DownloadStatus.COMPLETED
+    items = service.list_items(task.id)
+    assert [i.duration_seconds for i in items] == [1, 1, 2]
+    if not tie:
+        assert items[0].status is ItemStatus.SKIPPED
+        assert not items[0].output_path
+    assert len(deleted) == (0 if tie else 1)
+    kept = items if tie else items[1:]
+    assert all(i.status is ItemStatus.COMPLETED for i in kept)
+    assert set(tmp_path.rglob("*.mp4")) == {Path(i.output_path) for i in kept}
+    assert not list(tmp_path.rglob("重复文件"))
+
+
+def test_progress_burst_checks_disk_once_per_interval_and_flushes_duration(tmp_path):
+    from types import SimpleNamespace
+    service = TaskService(SQLiteTaskRepository(tmp_path / "tasks.db"))
+    task = service.create_tasks(CreateTaskRequest(
+        addresses="https://cdn.example/video.m3u8", save_directory=str(tmp_path)))[0]
+    checks = []
+    class Guard:
+        def check(self, *args):
+            checks.append(1)
+            return SimpleNamespace(can_start=True)
+    class Burst:
+        def download(self, task, item, path, **kwargs):
+            for i in range(100):
+                kwargs["on_progress"]({"downloaded": i, "percent": i})
+            kwargs["on_progress"]({"playlist_duration": 305, "percent": 100})
+            path.write_bytes(b"output")
+            return path
+    DownloadCoordinator(service, downloader=Burst(), disk_guard=Guard()).run_parent(task.id)
+    assert len(checks) <= 4
+    assert service.list_items(task.id)[0].playlist_duration == 305

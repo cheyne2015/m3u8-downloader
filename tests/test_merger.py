@@ -307,3 +307,11 @@ class TestDecryptSegments:
             result = decrypt_segments([segment], [path])
             with open(result[0], "rb") as stream:
                 assert stream.read() == plaintext
+
+
+def test_tiny_container_cannot_be_delivered(tmp_path):
+    from m3u8_downloader.merger import validate_media_file
+    tiny = tmp_path / "tiny.mp4"
+    tiny.write_bytes(b"1234ftyp")
+    with pytest.raises(RuntimeError, match="异常小"):
+        validate_media_file(tiny)

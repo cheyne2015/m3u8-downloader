@@ -171,8 +171,8 @@ def test_smart_coordinator_uses_learned_mode_first_and_keeps_fallback(tmp_path):
         service, extractor=Extractor(), retry_wait=lambda *_: False,
     ).run_extraction(task.id)
 
-    assert calls[:3] == [False, False, False]
-    assert calls[3] is True
+    assert calls == [False, True]
+    assert service.list_site_profiles()[0].preferred_extraction_mode == "deep"
 
 
 def test_runtime_statistics_tracks_speed_session_bytes_and_resources():

@@ -19,6 +19,19 @@ def discovery_page():
             pass
 
         def do_GET(self):
+            if self.path == "/play-data":
+                data = {"data": {"streams": [{"playUrl": "/a.m3u8?part=1&sig=abc"},
+                                             {"hls": "https://media.test/b.m3u8"}]},
+                        "ads": [{"url": "https://ads.test/ad.m3u8"}],
+                        "recommendations": [{"src": "/wrong.m3u8"}],
+                        "title": "https://wrong.test/comment.m3u8"}
+                body = json.dumps(data).replace("/", r"\/").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.path.startswith('/api/'):
                 if self.path == '/api/typed-slow':
                     self.send_response(200)
@@ -43,7 +56,33 @@ def discovery_page():
             if self.path.startswith('/failed-'):
                 self.connection.close()
                 return
-            if self.path == '/guarded':
+            if self.path in ("/two.wav?source=two.m3u8", "/three.wav?source=three.m3u8"):
+                import io, wave
+                buf = io.BytesIO()
+                with wave.open(buf, "wb") as w:
+                    w.setparams((1, 2, 8000, 0, "NONE", "NONE"))
+                    w.writeframes(bytes(16000 * (2 if self.path == "/two.wav?source=two.m3u8" else 3)))
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Content-Length", str(len(buf.getvalue())))
+                self.end_headers()
+                self.wfile.write(buf.getvalue())
+                return
+            if self.path == "/json-player":
+                body = b'<script>fetch("/play-data")</script>'
+            elif self.path == "/switch":
+                body = b"""<video preload="auto" src="/two.wav?source=two.m3u8"></video>
+                <script>const v=document.querySelector("video");
+                v.addEventListener("loadedmetadata",()=>{v.src="/three.wav?source=three.m3u8"}, {once:true})</script>"""
+            elif self.path == "/ad":
+                body = b'<video class="ad-player" preload="auto" src="/two.wav?source=two.m3u8"></video>'
+            elif self.path == "/lengths":
+                body = b'<video preload="auto" src="/two.wav?source=two.m3u8"></video><iframe src="/nested"></iframe>'
+            elif self.path == "/nested":
+                body = (b'<video preload="auto"></video><script>setTimeout(()=>{'
+                        b'document.querySelector("video").src="/three.wav?source=three.m3u8"'
+                        b'},150)</script>')
+            elif self.path == '/guarded':
                 body = b'''<title>Guarded responses</title><script>
                 for (const name of ['plain', 'oversize', 'invalid-marker', 'error'])
                   fetch('/api/' + name);
@@ -199,3 +238,38 @@ def test_all_four_lazy_players_are_activated_and_delayed_links_discovered(discov
         discovery_page + '/playlist-1.m3u8', discovery_page + '/playlist-2.m3u8',
         discovery_page + '/playlist-3.m3u8', discovery_page + '/playlist-4.m3u8',
     }
+
+
+def test_player_lengths_are_bound_to_exact_sources(discovery_page):
+    candidates, _ = extract_m3u8_from_page_with_title(
+        discovery_page + "/lengths", deep=True, estimate=False, no_proxy=True,
+        stop_event=threading.Event(),
+    )
+    assert {c.url: c.player_duration for c in candidates} == {
+        discovery_page + "/two.wav?source=two.m3u8": 2, discovery_page + "/three.wav?source=three.m3u8": 3,
+    }
+
+
+@pytest.mark.parametrize("worker", [False, True])
+def test_json_media_fields_without_player_requests(discovery_page, worker):
+    candidates, _ = extract_m3u8_from_page_with_title(
+        discovery_page + "/json-player", deep=True, estimate=False, no_proxy=True,
+        stop_event=threading.Event() if worker else None,
+    )
+    assert {c.url for c in candidates} == {discovery_page + "/a.m3u8?part=1&sig=abc",
+                                          "https://media.test/b.m3u8"}
+
+def test_player_switch_preserves_both_metadata_events(discovery_page):
+    candidates, _ = extract_m3u8_from_page_with_title(
+        discovery_page + "/switch", deep=True, estimate=False, no_proxy=True,
+        stop_event=threading.Event())
+    assert {c.url: c.player_duration for c in candidates} == {
+        discovery_page + "/two.wav?source=two.m3u8": 2,
+        discovery_page + "/three.wav?source=three.m3u8": 3}
+
+
+def test_ad_duration_is_not_used_as_program_length(discovery_page):
+    candidates, _ = extract_m3u8_from_page_with_title(
+        discovery_page + "/ad", deep=True, estimate=False, no_proxy=True,
+        stop_event=threading.Event())
+    assert candidates and candidates[0].player_duration is None
